@@ -1,0 +1,188 @@
+# Copyright (c) 2026 Vasanth Pragash
+"""Local, incremental index. Every file replacement is one SQLite transaction."""
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+
+import zlib
+
+from .documents import document
+from .layout import extract
+from .narrative import transcript_facts
+from .sources import contents, metadata
+
+ROOT = Path(__file__).resolve().parents[1]
+DATABASE = ROOT / "index_v3" / "financial_v3.sqlite"
+SUPPORTED = {".pdf", ".pptx", ".xlsx", ".xls", ".csv", ".txt", ".md", ".docx"}
+
+
+def connect(db=DATABASE):
+    Path(db).parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS files(
+            id INTEGER PRIMARY KEY, company TEXT, source TEXT, path TEXT,
+            digest TEXT, version TEXT, fiscal_end INTEGER, UNIQUE(company,source));
+        CREATE TABLE IF NOT EXISTS pages(
+            id INTEGER PRIMARY KEY, file_id INTEGER REFERENCES files ON DELETE CASCADE,
+            page INTEGER, location TEXT, body TEXT, facts TEXT, warning TEXT);
+        CREATE INDEX IF NOT EXISTS by_file ON pages(file_id,page);
+        CREATE TABLE IF NOT EXISTS artifacts(
+            page_id INTEGER PRIMARY KEY REFERENCES pages ON DELETE CASCADE,
+            metadata TEXT, layout BLOB, markdown TEXT DEFAULT '', vision_model TEXT DEFAULT '',
+            vision_status TEXT DEFAULT '', vision_facts TEXT DEFAULT '[]');
+        CREATE TABLE IF NOT EXISTS vectors(
+            page_id INTEGER REFERENCES pages ON DELETE CASCADE, model TEXT,
+            embedding BLOB, PRIMARY KEY(page_id,model));
+        CREATE TABLE IF NOT EXISTS semantic_pages(
+            page_id INTEGER PRIMARY KEY REFERENCES pages ON DELETE CASCADE,
+            config TEXT, status TEXT, summary TEXT, facts TEXT, response TEXT,
+            error TEXT, calls INTEGER, seconds REAL);
+    """)
+    return con
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def index_file(con, key, path, checksum, version, fiscal_end, unit_model):
+    """Commit only after the entire report has been read successfully."""
+    from .unit_review import local_model, review_table_units
+    from .search import client
+
+    if unit_model:
+        api = client()
+        local_model(api, unit_model)
+    count = warnings = n = calls = resolved = 0
+    bookmarks = contents(path)
+    with con:
+        # Cascade invalidation applies only to this file in the active index.
+        con.execute("DELETE FROM files WHERE company=? AND source=?", key)
+        file_id = con.execute("INSERT INTO files VALUES(NULL,?,?,?,?,?,?)",
+                              (*key, str(path), checksum, version, fiscal_end)).lastrowid
+        for n, (location, text, tables) in enumerate(document(path), 1):
+            info = metadata(key[1], text, bookmarks.get(n, ""), location)
+            facts = []
+            if info["document_type"] == "transcript":
+                facts.extend(transcript_facts(key[1], text, fiscal_end))
+            for table in tables:
+                cells = list(extract(table, fiscal_end, info["bookmark"] or location))
+                if unit_model:
+                    requests, changed = review_table_units(api, unit_model, table, cells)
+                    calls += requests
+                    resolved += changed
+                facts.extend(cells)
+
+            # Keep coordinates and cell boundaries for later audits and re-parsing.
+            layout = zlib.compress(json.dumps(tables, ensure_ascii=False).encode())
+            warning = "Little text. Inspect original or use vision." if len(text.strip()) < 40 else ""
+            warnings += bool(warning)
+            count += len(facts)
+            page_id = con.execute("INSERT INTO pages VALUES(NULL,?,?,?,?,?,?)",
+                                  (file_id, n, location, text, json.dumps(facts), warning)).lastrowid
+            con.execute("INSERT INTO artifacts(page_id,metadata,layout) VALUES(?,?,?)",
+                        (page_id, json.dumps(info), layout))
+        if not n:
+            raise ValueError(f"No pages found in {path.name}")
+    summary = f"{n} pages, {count} cells, {warnings} low-text pages"
+    if unit_model:
+        summary += f", {calls} Ollama calls, {resolved} units for review"
+    return summary
+
+
+def ingest(company="KVB", *, folder=None, db=DATABASE, fiscal_end=3, force=False,
+           files=None, unit_model=None):
+    """Re-index new or changed documents. A partial run keeps all other files."""
+    if fiscal_end not in range(1, 13):
+        raise ValueError("Use a fiscal year end month from 1 to 12.")
+    folder = Path(folder or ROOT / f"{company}_documents").resolve()
+    if not folder.is_dir():
+        raise FileNotFoundError(folder)
+    # A parser change also invalidates old results, even if the PDFs are identical.
+    # The new semantic stage does not change the native parser or its cache.
+    # Retain its previous store revision so previously ingested pages survive.
+    native_store_revision = "98082e74748b4c1676156566a9edf1aeaac296fdd6f5ac88df74f2474eabf3fc"
+    version = "".join(native_store_revision if m == "store" else
+                      digest(Path(__file__).with_name(m + ".py"))
+                      for m in ("amounts", "periods", "layout", "store", "unit_review",
+                                "sources", "documents", "narrative"))
+    if unit_model:
+        version += "|" + unit_model
+    paths = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*")
+             if p.is_file() and not p.name.startswith("~$") and p.suffix.lower() in SUPPORTED | {".ppt"}}
+    if not paths:
+        raise ValueError(f"No documents in {folder}")
+    selected = [files] if isinstance(files, str) else files
+    con = connect(db)
+    results = []
+    try:
+        for source in sorted(selected or paths):
+            path = paths[source]
+            checksum = digest(path)
+            key = (company, source)
+            old = con.execute("SELECT * FROM files WHERE company=? AND source=?", key).fetchone()
+            # A normal refresh can reuse the model-assisted result. Enabling a
+            # model for a rules-only file must run the extra pass at least once.
+            cached = old and (old["version"] == version or
+                              (not unit_model and old["version"].startswith(version + "|")))
+            if (not force and cached and old["digest"] == checksum
+                    and old["fiscal_end"] == fiscal_end and old["path"] == str(path)):
+                results.append((source, "cached"))
+                continue
+
+            summary = index_file(con, key, path, checksum, version, fiscal_end, unit_model)
+            results.append((source, summary))
+        if files is None:
+            # Prune only on a complete, successful folder scan.
+            with con:
+                for row in con.execute("SELECT id,source FROM files WHERE company=?", (company,)).fetchall():
+                    if row["source"] not in paths:
+                        con.execute("DELETE FROM files WHERE id=?", (row["id"],))
+        return results
+    finally:
+        con.close()
+
+
+def as_list(value):
+    if value is None:
+        return []
+    return [value] if isinstance(value, (str, int)) else list(value)
+
+
+def pages(company="KVB", *, files=None, pages=None, db=DATABASE):
+    """Explicit source filters must match. Never silently expand a bad filename."""
+    companies, requested, numbers = map(as_list, (company, files, pages))
+    con = connect(db)
+    try:
+        docs = [dict(r) for r in con.execute("SELECT * FROM files ORDER BY company,source")
+                if r["company"] in companies and (not requested or r["source"] in requested)]
+        missing = (set(companies) - {r["company"] for r in docs}) | (set(requested) - {r["source"] for r in docs})
+        if missing or not docs:
+            raise LookupError(f"Not indexed for this selection: {missing}. Run injest_v3 first.")
+        for doc in docs:
+            query = """SELECT p.id AS page_id,page,location,body,warning,p.facts,
+                              metadata,markdown,vision_model,vision_status,vision_facts,
+                              s.config AS semantic_config,s.status AS semantic_status,
+                              s.summary AS semantic_summary,s.facts AS semantic_facts,
+                              s.error AS semantic_error
+                       FROM pages p JOIN artifacts a ON p.id=a.page_id
+                       LEFT JOIN semantic_pages s ON s.page_id=p.id
+                       WHERE file_id=? ORDER BY page"""
+            for row in con.execute(query, (doc["id"],)):
+                if not numbers or row["page"] in numbers:
+                    data = {**doc, **dict(row), **json.loads(row["metadata"])}
+                    if row["semantic_status"] == "complete":
+                        from .semantic import merge_facts
+                        combined = merge_facts(json.loads(row["facts"]), json.loads(row["semantic_facts"]))
+                        data["facts"] = json.dumps(combined, ensure_ascii=False)
+                    elif row["vision_facts"] != "[]":
+                        combined = json.loads(row["facts"]) + json.loads(row["vision_facts"])
+                        data["facts"] = json.dumps(combined, ensure_ascii=False)
+                    yield data
+    finally:
+        con.close()
