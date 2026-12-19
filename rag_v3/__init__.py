@@ -28,15 +28,12 @@ def answer_question(question, company="KVB", *, files=None, mode="auto", excel=N
     if mode == "data":
         try:
             data = lookup(company, files=files, **plan)
-        except LookupError:
-            if not automatic:
-                raise
-            # A figure may exist in the source or semantic summary without a
-            # usable structured row. Automatic mode can ask the reader.
-            return ask(question, company, files=files, mode="auto",
-                       **{k: v for k, v in options.items() if k in {"db", "pages"}})
+        except LookupError as error:
+            # Do not silently replace a missing structured figure with an LLM
+            # answer. The reader is available separately for source research.
+            raise LookupError("No structured figure found. Inspect the original report or use ask() for source review.") from error
         if data.attrs["missing"]:
             print("Missing:", ", ".join(data.attrs["missing"]))
-        return data[["company", "label", "period", "reported", "unit", "base",
+        return data[["company", "label", "period", "raw", "reported", "unit", "base",
                      "source", "location", "scope", "status"]]
     return ask(question, company, mode=mode, files=files, **options)

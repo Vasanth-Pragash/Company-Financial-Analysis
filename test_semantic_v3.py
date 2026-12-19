@@ -71,7 +71,8 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(api.chat.call_count, 2)
         self.assertTrue(all(p["semantic_status"] == "complete" for p in pages("CUB", db=self.db)))
         profit = lookup("CUB", metrics="Net profit", periods="Q1 FY23", db=self.db)
-        self.assertEqual(profit.base.iloc[0], 2_250_000_000)
+        self.assertIsNone(profit.base.iloc[0])
+        self.assertEqual(profit.raw.iloc[0], "225")
         self.assertEqual(profit.kind.iloc[0], "actual")
         facts = lookup("CUB", metrics="Net profit", db=self.db)
         self.assertEqual(len(facts), 2)
@@ -79,7 +80,9 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(len(all_facts), 3)
         target = export_excel(self.folder / "metrics.xlsx", company="CUB", metrics="Net profit", db=self.db)
         book = load_workbook(target)
-        self.assertEqual(book["Inputs"]["D4"].value, 2_250_000_000)
+        self.assertIsNone(book["Inputs"]["D4"].value)
+        self.assertEqual(book["Inputs"]["I4"].value, "225")
+        self.assertEqual(book["Coverage"]["D4"].value, 2)
         self.assertEqual(book["Inputs"]["V4"].value, self.data["observations"][0]["quote"])
         calls = api.chat.call_count
         second = self.run_pipeline()
@@ -141,6 +144,89 @@ class SemanticTests(unittest.TestCase):
         result = self.run_pipeline()
         self.assertEqual((result["semantic_cached"], result["semantic_pages"]), (1, 1))
 
+    @patch("rag_v3.enrich.client")
+    @patch("rag_v3.pipeline.client")
+    def test_visual_recovery_crops_and_rejects_invalid_table(self, pipeline, enrich):
+        from io import BytesIO
+        from PIL import Image
+
+        api = self.fake_api()
+        api.list.return_value = {"models": [{"model": name} for name in
+                                 ("gemma4:12b", "qwen3:14b", "qwen3-vl:8b")]}
+        pipeline.return_value = enrich.return_value = api
+        invalid = dict(summary="", observations=[], tables=[dict(
+            statement="", scope="", caption="INR crore",
+            columns=[dict(heading="FY25", period="FY2025", kind="actual")],
+            rows=[dict(label="Profit", section="", unit="", values=["1", "2"])])])
+        heights = []
+
+        def answer(**kwargs):
+            image = kwargs["messages"][1]["images"][0]
+            with Image.open(BytesIO(image)) as pic:
+                heights.append(pic.height)
+            if heights[-1] > 1200:
+                if kwargs["model"] == "gemma4:12b":
+                    return {"message": {"content": json.dumps(invalid)}}
+                return {"done_reason": "length"}
+            return {"message": {"content": json.dumps(self.data)}}
+
+        api.chat.side_effect = answer
+        report = run_ingest("CUB", folder=self.folder, files=self.source, db=self.db,
+                            vision="all", embed_model=None, retries=0, workers=1,
+                            page_numbers=[1], strict=True)
+        self.assertEqual(report["semantic_pages"], 1)
+        self.assertEqual(report["model_calls"], 4)
+        self.assertGreater(heights[0], heights[2])
+        self.assertEqual([p["semantic_status"] for p in pages("CUB", db=self.db)],
+                         ["complete", None])
+        self.assertIsNone(lookup("CUB", metrics="Net profit", db=self.db).base.iloc[0])
+
+    @patch("rag_v3.enrich.client")
+    @patch("rag_v3.pipeline.client")
+    def test_content_failures_do_not_stop_later_pages(self, pipeline, enrich):
+        with fitz.open() as pdf:
+            for index in range(4):
+                pdf.new_page().insert_text((40, 40), f"page {index+1}")
+            pdf.save(self.folder / "four.pdf")
+        api = self.fake_api()
+        pipeline.return_value = enrich.return_value = api
+        empty = {"message": {"content": json.dumps(dict(summary="ok", tables=[], observations=[]))}}
+        api.chat.side_effect = lambda **kw: (empty if "p. 4;" in kw["messages"][1]["content"]
+                                             else {"done_reason": "length"})
+        report = run_ingest("CUB", folder=self.folder, files="four.pdf", db=self.db,
+                            vision="off", embed_model=None, retries=0, workers=1)
+        self.assertEqual((report["semantic_pages"], report["semantic_failures"]), (1, 3))
+        self.assertEqual([p["semantic_status"] for p in pages("CUB", files="four.pdf", db=self.db)],
+                         ["failed", "failed", "failed", "complete"])
+
+    @patch("rag_v3.enrich.client")
+    @patch("rag_v3.pipeline.client")
+    def test_reuse_completed_after_settings_change(self, pipeline, enrich):
+        api = self.fake_api()
+        pipeline.return_value = enrich.return_value = api
+        self.run_pipeline()
+        calls = api.chat.call_count
+        result = run_ingest("CUB", folder=self.folder, files=self.source, db=self.db,
+                            vision="off", embed_model=None, context=16000,
+                            reuse_completed=True)
+        self.assertEqual(result["semantic_cached"], 2)
+        self.assertEqual(api.chat.call_count, calls)
+
+    def test_previous_unverified_cached_values_are_withheld(self):
+        from rag_v3.lookup import withhold_review_values, review_conflicts
+        candidate = dict(label="Revenue", period="FY2025", unit="INR million", scope="",
+                         section="", raw="12.5", reported="12.5", multiplier="1000000",
+                         base="12500000", status="vision review", origin="semantic", kind="actual")
+        native = dict(candidate, reported="10", raw="10", base="10000000",
+                      status="parsed", origin="native")
+        review_conflicts([candidate, native])
+        self.assertIn("conflicting", native["status"])
+        self.assertIsNone(withhold_review_values(native)["base"])
+        masked = withhold_review_values(candidate)
+        self.assertIsNone(masked["base"])
+        self.assertIsNone(masked["reported"])
+        self.assertEqual(masked["raw"], "12.5")
+
     @unittest.skipUnless((ROOT / "KVB_documents" / "KYB 2024-2025 Annual Report.pdf").exists(), "KVB report missing")
     def test_kvb_spaced_amount(self):
         with fitz.open(ROOT / "KVB_documents" / "KYB 2024-2025 Annual Report.pdf") as pdf:
@@ -150,4 +236,5 @@ class SemanticTests(unittest.TestCase):
                  columns=[dict(heading="31.03.2025", period="2025-03-31", kind="actual")],
                  rows=[dict(label="Capital", section="", unit="", values=["161 02 49"])])])
         fact = next(extract_facts(page, data, "test", visual=True))
-        self.assertEqual(fact["base"], "1610249000")
+        self.assertIsNone(fact["base"])
+        self.assertEqual(fact["raw"], "161 02 49")

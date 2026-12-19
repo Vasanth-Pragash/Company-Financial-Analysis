@@ -27,7 +27,7 @@ flowchart TD
     G --> F
 ```
 
-The native and model-assisted results remain separate. An LLM reading is a candidate for review, not an assurance of correctness. Important numbers should always be reconciled against the source. Full-document mode batches long files to respect the model context limit, and may lose information during synthesis.
+The native and model-assisted results remain separate. Malformed or token-limited responses are retried using smaller overlapping page regions. Unresolved pages remain flagged and retryable. An LLM reading is a candidate for review, not an assurance of correctness. Unverified and conflicting readings retain raw evidence but have blank numeric fields in lookups and Excel. Never treat native parsed figures as independently audited; reconcile them against the original source before valuation. Full-document mode batches long files to respect the model context limit, and may lose information during synthesis.
 
 ## Quick start without an LLM
 
@@ -46,7 +46,7 @@ The demo creates a fictional company CSV, runs native ingestion, retrieves reven
 1. Install and start [Ollama](https://ollama.com/). Check installed models with `ollama list`. The included configuration supports `qwen3:14b`, `qwen3-vl:8b` and `nomic-embed-text`, among other configurable models. Download any selected models separately using `ollama pull MODEL`.
 2. Run `python check_ollama_v3.py` in your environment. It uses synthetic examples if local report fixtures are absent and records connection/extraction test outcomes in `index_v3/`.
 3. Add your own files in `TICKER_documents/` folders, such as `ACME_documents/`. Supported native formats include PDF, PPTX, Excel, CSV, DOCX and text. Rendering slides requires LibreOffice or a PDF export.
-4. Open `injest_v3.ipynb` in Jupyter or VS Code, select the Python environment, adjust models, company selection and fiscal year-end, and run the cells. Use `vision="auto"` for selective page images or `vision="all"` for every PDF page. Set `workers=1` if GPU memory is constrained.
+4. Open `injest_v3.ipynb` in Jupyter or VS Code, select the Python environment, adjust models, company selection and fiscal year-end, and run the cells. Use `vision="auto"` for selective page images or `vision="all"` for every PDF page. Set `workers=1` if GPU memory is constrained. Use `reuse_completed=True` to preserve completed reads during a recovery run, or `False` to refresh with changed settings.
 5. Open `query_v3.ipynb`. Change the company, metric and filename to your own sources. Use the export examples to create a new workbook.
 
 If Jupyter is not already installed, install it with `python -m pip install notebook` in the same environment. Run `python -m notebook` from the project folder.
@@ -66,7 +66,7 @@ print(rows[["label", "raw", "unit", "base", "status"]])
 export_excel("Demo_revenue.xlsx", company="DEMO", metrics="Revenue")
 ```
 
-More examples are in the notebooks. `ask()` supports `mode="full"` for selected document text without embeddings, and `mode="vision"` for original PDF images. These modes require a configured local language model.
+More examples are in the notebooks. To retry one page, pass its exact filename and `page_numbers=[50]` to `run_ingest()`; disable embeddings temporarily with `embed_model=None`. `ask()` supports `mode="full"` for selected document text without embeddings, and `mode="vision"` for original PDF images. These modes require a configured local language model.
 
 ## Project structure
 
@@ -95,3 +95,5 @@ Tests requiring specific real annual reports are skipped if those reports are ab
 Created and maintained by **Vasanth Pragash**. If you use this project in research, software or a publication, please credit the original project and link to its repository. See `CITATION.cff` for citation details. Contributions and bug reports are welcome via issues and pull requests. The maintainer reviews and decides which changes to merge into the official repository.
 
 Copyright (c) 2026 Vasanth Pragash. See the repository's `LICENSE` for the software license. Third-party dependencies remain under their respective licenses, including PyMuPDF (AGPL or commercial licensing). This project does not grant rights to third-party source documents or model weights.
+
+Excel exports include a `Coverage` sheet with completed, failed and pending model page counts for selected sources. Completion and reconciliation checks do not establish source accuracy.

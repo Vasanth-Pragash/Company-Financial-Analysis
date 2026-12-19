@@ -64,6 +64,46 @@ def requested(question):
                 periods=dates, scope=scope, annual_only="annual report" in q)
 
 
+def withhold_review_values(cell):
+    """Retain raw evidence, never expose review candidates as numeric inputs.
+
+    Apply at read time as well as ingestion so older cached model readings
+    cannot bypass this rule. A native parsed value is still not human-audited.
+    """
+    if (cell.get("status") != "parsed" or cell.get("origin") == "semantic"
+            or cell.get("kind", "actual") not in {"actual", "historical"}):
+        for field in ("reported", "multiplier", "base"):
+            cell[field] = None
+    return cell
+
+
+def review_conflicts(records):
+    """Withhold native amounts if a same-page interpretation disagrees.
+
+    Match exact scope, section, period and unit. Do not treat different report
+    editions or distinct tables as a single financial observation.
+    """
+    def key(row):
+        return (metric_name(row["label"]), row.get("period"), row.get("unit"),
+                row.get("scope", ""), normalize(row.get("section", "")))
+
+    readings = {}
+    for row in records:
+        if row.get("origin") == "semantic" and row.get("reported") is not None:
+            if row.get("kind") in {"actual", "historical"} and row.get("period"):
+                readings.setdefault(key(row), set()).add(Decimal(row["reported"]))
+    for row in records:
+        if row.get("status") == "parsed" and row.get("reported") is not None:
+            if readings.get(key(row), set()) - {Decimal(row["reported"])}:
+                row["status"] = "conflicting readings; source review required"
+        # An explicit forecast column is not a reported historical amount.
+        heading = row.get("heading", "")
+        if re.search(r"\b(?:forecast|estimat(?:e|ed)|project(?:ed|ion)|guidance|target|budget|pro forma)\b|\bFY\s*\d{2,4}[EF]\b", heading, re.I):
+            row["kind"] = "forecast"
+            row["status"] = "forecast; source review required"
+    return records
+
+
 def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=None,
            pages=None, scope=None, db=DATABASE, annual_only=False, include_nonactual=False):
     """Preserve all candidates and source references, including restatements."""
@@ -73,10 +113,17 @@ def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=
         raise ValueError("Specify statements or metrics. Custom metrics use exact row labels.")
     rows = []
     checked = set()
+    coverage = {}
     for page in read_pages(company, files=files, pages=pages, db=db):
         if annual_only and "annual" not in page["source"].lower():
             continue
-        for cell in json.loads(page["facts"]):
+        # Track coverage of the entire selected source, not just matching rows.
+        key = (page["company"], page["source"])
+        counts = coverage.setdefault(key, dict(pages=0, complete=0, failed=0, pending=0))
+        counts["pages"] += 1
+        status = page.get("semantic_status")
+        counts[status if status in {"complete", "failed"} else "pending"] += 1
+        for cell in review_conflicts(json.loads(page["facts"])):
             cell.setdefault("unit_source", "legacy")
             cell.setdefault("kind", "actual")
             cell.setdefault("source_quote", "")
@@ -96,6 +143,7 @@ def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=
                 if digest(Path(page["path"])) != page["digest"]:
                     raise ValueError(f"Re-ingest changed source: {page['source']}")
                 checked.add(page["path"])
+            cell = withhold_review_values(cell)
             for key in ("reported", "multiplier", "base"):
                 if cell[key] is not None:
                     cell[key] = Decimal(cell[key])
@@ -109,4 +157,6 @@ def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=
     missing = (wanted - found) | (kinds - set(frame.statement))
     missing.update(set(as_list(company)) - set(frame.company))
     frame.attrs["missing"] = sorted(missing)
+    frame.attrs["coverage"] = [dict(company=key[0], source=key[1], **counts)
+                               for key, counts in coverage.items()]
     return frame

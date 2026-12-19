@@ -48,11 +48,18 @@ historical, guidance, forecast, movement, question or other as kind.
 Each row contains exact label, section, row unit override (or empty), and a
 string value per column. Preserve blanks, dashes, Nil, signs and digits. Spaces
 within a single cell can be digit grouping. Never merge neighboring cells.
+Define only value-bearing columns, not serial numbers, row labels or note markers.
+Before returning JSON, check every row has exactly one value for each defined
+column, including an empty string for each genuinely blank cell. Do not invent
+values or shift values into a different column to make the counts match.
 For prose, quote the exact passage containing the metric, amount and unit.
 Split a sentence with multiple figures into separate observations, each with its
 own period and kind. Do not present analyst questions or future guidance as actuals.
 Use exact source units such as Rs. crore, INR million, %, bps or USD thousand.
 Do not calculate conversions or add zeros. Use empty strings for unknown fields.
+Do not estimate, interpolate, infer missing values, or invent periods or units.
+Only extract values printed in the source. Clearly distinguish a source's own
+forecast or estimate from an actual result; never supply your own estimate.
 Previous/next page text is context only. Never extract its figures as target facts.
 If the page has no financial data, still summarize it and return empty arrays.
 """
@@ -114,10 +121,6 @@ def make_fact(page, label, raw, caption, heading, canonical, kind, scope, statem
     evidence = normalized(page["body"])
     quote_ok = bool(quote and normalized(quote) in evidence)
     amount = exact_amount(raw, quote if quote_ok else page["body"])
-    # In tables the native text may be out of order. Retain the model's visual
-    # reading as a candidate without claiming that the text verified its layout.
-    if visual and amount is None:
-        amount = number(raw, pairs=bool(PAIRS.fullmatch(clean(raw).strip("()"))))
     unit, multiplier = units(caption, label, raw)
     unit_ok = bool(caption and normalized(caption) in evidence)
     if quote_ok and caption and multiplier is not None:
@@ -126,9 +129,9 @@ def make_fact(page, label, raw, caption, heading, canonical, kind, scope, statem
         unit_ok = unit_ok or units(quote, label, raw) == (unit, multiplier)
     if unit == "%" and "%" in raw and source_value(raw, page["body"]):
         unit_ok = True
-    if not unit_ok and not visual:
+    if not unit_ok:
         multiplier = None
-    if quote and not quote_ok and not visual:
+    if quote and not quote_ok:
         amount = None
     key = period(canonical, fiscal_end=page["fiscal_end"]) or period(heading, fiscal_end=page["fiscal_end"])
     flags = ["model review"] if quote_ok or not visual else ["vision review"]
@@ -142,7 +145,11 @@ def make_fact(page, label, raw, caption, heading, canonical, kind, scope, statem
         flags.append("unresolved period")
     if kind not in {"actual", "historical"}:
         flags.append(kind)
-    base = amount * multiplier if amount is not None and multiplier is not None and key else None
+    # Matching a number somewhere on a page does not establish its row, unit
+    # and period. Model-only figures are audit candidates, not approved inputs.
+    # Keep the exact reading and provenance; never populate a normalized value.
+    flags.append("source review required")
+    base = None
     return dict(label=label, raw=raw, reported=str(amount) if amount is not None else None,
                 unit=unit, multiplier=str(multiplier) if multiplier is not None else None,
                 base=str(base) if base is not None else None, heading=heading, period=key,

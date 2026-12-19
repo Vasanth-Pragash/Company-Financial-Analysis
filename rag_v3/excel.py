@@ -67,7 +67,7 @@ def wide_sheet(book, title, data):
     headers = ["Company", "Line item", "Section", "Reported unit", *periods,
                "Scope", "Source", "Location", "Note", "Review"]
     widths = [16, 51, 32, 19] + [20] * len(periods) + [17, 52, 16, 10, 29]
-    ws = sheet(book, title, "Reported figures  /  Percentages in points  /  Blank means unavailable. See Inputs for base units.",
+    ws = sheet(book, title, "Reported figures / Blank means missing or requires source review. Verify all figures before valuation.",
                headers, widths)
     keys = ["company", "source", "page", "line", "label", "unit", "scope"]
     for _, group in data.groupby(keys, sort=False):
@@ -113,7 +113,7 @@ def export_excel(path, question=None, *, company="KVB", **filters):
               "status", "raw", "heading", "caption", "statement", "scope", "section",
               "source", "location", "line", "column", "note", "unit_source",
               "kind", "source_quote", "extraction_model"]
-    ws = sheet(book, "Inputs", "Base = reported × multiplier. Percentages become fractions. Filter status to parsed before linking.",
+    ws = sheet(book, "Inputs", "Base = reported x multiplier. Review candidates have blank numeric inputs. Parsed does not mean human-audited.",
                fields, [16, 51, 19, 24, 19, 22, 17, 26, 19, 27, 28, 21, 18, 35, 55, 16, 10, 10, 10, 29, 17, 65, 22])
     for row in data[fields].itertuples(index=False):
         bg = "FFF0D0" if row.status != "parsed" else ("F1F6FA" if ws.max_row % 2 else "FFFFFF")
@@ -132,6 +132,14 @@ def export_excel(path, question=None, *, company="KVB", **filters):
                ["Company", "Source file", "SHA-256", "Extracted cells", "Review flags"], [17, 58, 72, 18, 18])
     for (ticker, source, checksum), group in data.groupby(["company", "source", "digest"]):
         write_row(ws, [ticker, source, checksum, len(group), int((group.status != "parsed").sum())])
+    # A workbook may contain native figures even if its model pass is incomplete.
+    # Make that explicit; completion is not a guarantee of extraction accuracy.
+    ws = sheet(book, "Coverage", "Page-read status for selected sources. Failed or pending pages may contain additional data.",
+               ["Company", "Source file", "Pages", "Complete", "Failed", "Pending"],
+               [16, 60, 14, 14, 14, 14])
+    for item in data.attrs.get("coverage", []):
+        write_row(ws, [item[k] for k in ("company", "source", "pages", "complete", "failed", "pending")],
+                  fill="FFF0D0" if item["failed"] or item["pending"] else "E9F5F3")
     for ws in book:
         ws.auto_filter.ref = f"A3:{get_column_letter(ws.max_column)}{ws.max_row}"
     # Exclusive create protects existing exports as well as DCF templates.

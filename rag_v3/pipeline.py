@@ -14,12 +14,15 @@ EMBED = "nomic-embed-text"
 def run_ingest(company="KVB", *, folder=None, files=None, fiscal_end=3,
                unit_model=None, vision="auto", vision_models=VISION,
                embed_model=EMBED, force=False, retries=1, strict=False, db=DATABASE,
-               semantic=True, text_models=("gemma4:12b", TEXT), workers=2, context=16384):
+               semantic=True, text_models=("gemma4:12b", TEXT), workers=2, context=16384,
+               reuse_completed=False, page_numbers=None):
     """Run extraction, optional model review, page transcription and embeddings."""
     if vision not in {"auto", "selective", "all", "off"}:
         raise ValueError("Choose auto, all or off for vision.")
     if not 1 <= workers <= 4:
         raise ValueError("Choose between 1 and 4 model workers.")
+    if page_numbers is not None and (not semantic or not files):
+        raise ValueError("Select a file and enable semantic reading for page_numbers.")
     if vision != "off" and not vision_models:
         raise ValueError("Choose a local vision model or turn vision off.")
 
@@ -61,13 +64,14 @@ def run_ingest(company="KVB", *, folder=None, files=None, fiscal_end=3,
             print(f"{company} | Model reading {source}", flush=True)
             report = read_file(company, source, db, text_models=text_models,
                                vision_models=vision_models, vision=vision, workers=workers,
-                               context=context, retries=retries, strict=strict)
+                               context=context, retries=retries, strict=strict,
+                               reuse_completed=reuse_completed, page_numbers=page_numbers)
             summary["semantic_pages"] += report["completed"]
             summary["semantic_cached"] += report["cached"]
             summary["semantic_failures"] += report["failed"]
             summary["model_facts"] += report["facts"]
             summary["model_calls"] += report["calls"]
-            if report["failed"] and not report["completed"] and not report["cached"]:
+            if report["operational_failures"] and not report["completed"] and not report["cached"]:
                 raise RuntimeError(f"All pages failed in {source}. Check Ollama and rerun to resume.")
         elif vision != "off":
             done, failed = enrich_file(company, source, db, api, vision_models,

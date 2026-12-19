@@ -26,12 +26,12 @@ def test_units(folder, db):
     run_ingest("DEMO", folder=folder, files=sample.name, db=db,
                vision="off", embed_model=None, unit_model=TEXT, semantic=False)
     row = lookup("DEMO", metrics="Revenue", periods="FY25", db=db).iloc[0]
-    if row.base != 12_500_000 or row.status != "model review":
+    if row.raw != "12.5" or row.unit != "INR million" or row.status != "model review" or row.base is not None:
         raise ValueError("The model did not link the printed million caption.")
     result = export_excel(folder / "sample.xlsx", company="DEMO", metrics="Revenue", db=db)
-    if load_workbook(result)["Inputs"]["D4"].value != 12_500_000:
-        raise ValueError("Incorrect Excel base value.")
-    return "Model-selected unit persisted and exported correctly"
+    if load_workbook(result)["Inputs"]["D4"].value is not None:
+        raise ValueError("Unreviewed model value leaked into the Excel base column.")
+    return "Model-selected unit recorded; unreviewed numeric input withheld"
 
 
 def test_vision(folder, db):
@@ -82,8 +82,8 @@ def test_semantic(folder, db):
                          vision="off", embed_model=None, workers=1, strict=True)
     assert summary["semantic_pages"] == 1
     facts = lookup("DEMO", files=sample.name, metrics="Net profit", db=db)
-    if not any(v == 2_250_000_000 for v in facts.base):
-        raise ValueError("Model did not extract the Rs.225 crore actual profit with a supported unit.")
+    if not any(re.fullmatch(r"225(?:\.0+)?", str(v).strip()) for v in facts.raw) or facts.base.notna().any():
+        raise ValueError("Model did not retain the Rs.225 crore source candidate safely.")
     return f"Page read and {summary['model_facts']} model facts saved"
 
 
