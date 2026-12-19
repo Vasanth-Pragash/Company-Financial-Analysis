@@ -1,0 +1,7 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the original project."
+title: "Company Financial Analysis"
+type: software
+authors:
+  - family-names: Pragash
+    given-names: Vasanth

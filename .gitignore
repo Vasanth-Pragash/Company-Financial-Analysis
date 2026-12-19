@@ -1,0 +1,40 @@
+# Local document libraries, extracted facts, embeddings and exports
+*_documents/
+index*/
+exports*/
+chroma*/
+*_index_metadata*.json
+*.sqlite*
+*.db*
+*.pdf
+*.csv
+*.parquet
+*.xlsx
+*.xls
+*.pptx
+*.docx
+*.zip
+*.log
+tmp/
+
+# Secrets and local settings
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+secrets*.json
+
+# Python and Jupyter artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.coverage
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

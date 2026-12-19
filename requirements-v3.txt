@@ -1,0 +1,11 @@
+PyMuPDF>=1.24
+numpy
+pandas
+openpyxl>=3.1
+ollama>=0.6
+httpx
+python-docx
+python-pptx
+xlrd
+ipykernel
+nbformat
