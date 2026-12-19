@@ -80,7 +80,7 @@ def page_image(page):
 
 def ask(question, company="KVB", *, mode="auto", files=None, pages=None,
         model=None, context=16384, top_k=8, overflow="batch", db=DATABASE,
-        embed_model="nomic-embed-text", progress=print):
+        embed_model="nomic-embed-text", vector_backend="chroma", progress=print):
     """Read selected sources via search, hybrid, full text or page images."""
     if mode not in {"auto", "search", "hybrid", "full", "vision"} or overflow not in {"batch", "raise"}:
         raise ValueError("Choose auto/search/hybrid/full/vision and batch/raise.")
@@ -91,9 +91,12 @@ def ask(question, company="KVB", *, mode="auto", files=None, pages=None,
     if not docs:
         raise LookupError("No selected pages.")
     if mode == "auto":
-        mode = "hybrid" if indexed(docs, db, embed_model) else "search"
+        mode = "hybrid" if indexed(docs, db, embed_model, vector_backend) else "search"
+        if mode == "search":
+            progress(f"{vector_backend} index incomplete or unavailable; using keyword search.")
     if mode in {"search", "hybrid"}:
-        docs = search(question, docs, db=db, top_k=top_k, hybrid=mode == "hybrid", model=embed_model)
+        docs = search(question, docs, db=db, top_k=top_k, hybrid=mode == "hybrid",
+                      model=embed_model, backend=vector_backend)
     if not docs:
         raise LookupError("No matching text. Try full or vision mode with a specific file.")
     for path, checksum in {(p["path"], p["digest"]) for p in docs}:

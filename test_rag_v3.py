@@ -111,6 +111,129 @@ class LocalIndex(unittest.TestCase):
         with self.assertRaises(LookupError):
             list(pages("TEST", files="bad.csv", db=self.db))
 
+    @patch("rag_v3.search.client")
+    def test_inspect_embedding_inputs(self, factory):
+        from rag_v3 import inspect_embedding_chunks
+
+        before = inspect_embedding_chunks("TEST", files=self.path.name, page_numbers=[1], db=self.db)
+        self.assertEqual(set(before.vector_status), {"not embedded"})
+        factory.assert_not_called()  # Inspection requires no model or network.
+
+        api = factory.return_value
+        api.list.return_value = {"models": [{"model": "nomic-embed-text:latest", "digest": "test-digest"}]}
+        api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
+        api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
+        embed("TEST", files=self.path.name, db=self.db)
+        after = inspect_embedding_chunks("TEST", files=self.path.name, page_numbers=[1], db=self.db)
+        self.assertEqual(set(after.vector_status), {"stored"})
+        self.assertEqual(after.chunk_text.tolist(), api.embed.call_args.kwargs["input"])
+        self.assertEqual(after.chunk_text.tolist(), before.chunk_text.tolist())
+        self.assertEqual(set(after.text_origin), {"stored document"})
+
+    @patch("rag_v3.search.client")
+    def test_chroma_revision_and_company_scope(self, factory):
+        from rag_v3 import inspect_embedding_chunks
+        from rag_v3.search import indexed, search
+        from rag_v3.vector_index import chroma_path
+
+        api = factory.return_value
+        api.list.return_value = {"models": [{"model": "nomic-embed-text", "digest": "revision-a"}]}
+        api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
+        api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
+        peer = self.folder / "peer"
+        peer.mkdir()
+        (peer / "sample.csv").write_text("Metric,FY25\nOther company revenue,91")
+        ingest("PEER", folder=peer, db=self.db)
+        self.assertEqual(embed(["TEST", "PEER"], db=self.db), 2)
+        self.assertTrue(chroma_path(self.db).is_dir())
+        docs = list(pages("TEST", db=self.db))
+        self.assertTrue(indexed(docs, self.db, "nomic-embed-text"))
+        self.assertEqual([p["company"] for p in search("margin", docs, db=self.db, hybrid=True)], ["TEST"])
+        old = inspect_embedding_chunks("TEST", db=self.db)
+
+        # A replaced source must never retrieve the old Chroma revision, even
+        # if SQLite reuses its numerical page ID or the old chunks still exist.
+        self.path.write_text("Metric,FY25,FY24\nMargin (%),7.2,4.6")
+        ingest("TEST", files=self.path.name, folder=self.folder, db=self.db)
+        docs = list(pages("TEST", db=self.db))
+        self.assertFalse(indexed(docs, self.db, "nomic-embed-text"))
+        with self.assertRaises(LookupError):
+            search("margin", docs, db=self.db, hybrid=True)
+        self.assertEqual(embed("TEST", db=self.db), 1)
+        current = inspect_embedding_chunks("TEST", db=self.db)
+        self.assertTrue(set(current.chunk_id).isdisjoint(old.chunk_id))
+        self.assertEqual(set(current.vector_status), {"stored"})
+        self.assertIn("7.2", " ".join(current.chunk_text))
+        self.assertEqual(embed("PEER", db=self.db), 0)
+
+        # A model tag updated to different weights cannot silently mix vectors.
+        api.list.return_value = {"models": [{"model": "nomic-embed-text", "digest": "revision-b"}]}
+        api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
+        with self.assertRaisesRegex(ValueError, "model revision differs"):
+            embed("TEST", db=self.db)
+
+    @patch("rag_v3.search.client")
+    def test_sqlite_exact_backend_and_legacy_cache(self, factory):
+        from rag_v3 import inspect_embedding_chunks
+        from rag_v3.search import search, indexed
+        from rag_v3.store import connect
+        api = factory.return_value
+        api.list.return_value = {"models": [{"model": "nomic-embed-text", "digest": "test-digest"}]}
+        api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
+        api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
+        docs = list(pages("TEST", db=self.db))
+        con = connect(self.db)
+        try:
+            with con:
+                con.execute("INSERT INTO vectors VALUES(?,?,?)", (docs[0]["page_id"], "nomic-embed-text", b"old"))
+        finally:
+            con.close()
+        self.assertFalse(indexed(docs, self.db, "nomic-embed-text", "sqlite"))
+        self.assertEqual(embed("TEST", db=self.db, backend="sqlite"), 1)
+        self.assertEqual(embed("TEST", db=self.db, backend="sqlite"), 0)
+        self.assertEqual(set(inspect_embedding_chunks("TEST", db=self.db, backend="sqlite").vector_status), {"stored"})
+        self.assertEqual(len(search("margin", docs, db=self.db, hybrid=True, backend="sqlite")), 1)
+        # The default Chroma index is separate; exact vectors do not count as Chroma coverage.
+        self.assertFalse(indexed(docs, self.db, "nomic-embed-text", "chroma"))
+
+    @patch("rag_v3.search.client")
+    def test_chroma_partial_resume_and_semantic_refresh(self, factory):
+        from rag_v3 import inspect_embedding_chunks
+        from rag_v3.search import indexed
+        from rag_v3.store import connect
+        from rag_v3.vector_index import open_index
+
+        api = factory.return_value
+        api.list.return_value = {"models": [{"model": "nomic-embed-text", "digest": "test-digest"}]}
+        api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
+        api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
+        sample = self.folder / "long.txt"
+        sample.write_text("\n".join(f"Financial observation number {i}." for i in range(150)))
+        ingest("TEST", folder=self.folder, files=sample.name, db=self.db)
+        embed("TEST", files=sample.name, db=self.db)
+        initial = inspect_embedding_chunks("TEST", files=sample.name, db=self.db)
+        self.assertGreater(len(initial), 1)
+        # Simulate a partially written derived index, only in this temporary test.
+        with open_index(self.db, "nomic-embed-text") as index:
+            index.collection.delete(ids=[initial.chunk_id.iloc[0]])
+        self.assertEqual(embed("TEST", files=sample.name, db=self.db), 1)
+        self.assertEqual(len(api.embed.call_args.kwargs["input"]), 1)
+
+        # A new semantic reading changes the revision even if the PDF is unchanged.
+        page = next(pages("TEST", files=sample.name, db=self.db))
+        con = connect(self.db)
+        try:
+            with con:
+                con.execute("INSERT INTO semantic_pages VALUES(?,?,?,?,?,?,?,?,?)",
+                            (page["page_id"], "test-config", "complete", "New reviewed narrative", "[]", "[]", "", 1, 0))
+        finally:
+            con.close()
+        self.assertFalse(indexed(list(pages("TEST", files=sample.name, db=self.db)), self.db, "nomic-embed-text"))
+        self.assertEqual(embed("TEST", files=sample.name, db=self.db), 1)
+        refreshed = inspect_embedding_chunks("TEST", files=sample.name, db=self.db)
+        self.assertTrue(set(initial.chunk_id).isdisjoint(refreshed.chunk_id))
+        self.assertIn("New reviewed narrative", " ".join(refreshed.chunk_text))
+
     def test_export_literal(self):
         path = self.folder / "test.xlsx"
         export_excel(path, company="TEST", metrics=["=SUM(A1)"], db=self.db)
@@ -124,6 +247,8 @@ class LocalIndex(unittest.TestCase):
         api = reader_api.return_value
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         api.chat.return_value = {"message": {"content": "Test response"}}
+        search_api.return_value.list.return_value = {"models": [{"model": "nomic-embed-text:latest", "digest": "test-digest"}]}
+        search_api.return_value.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         search_api.return_value.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
         self.assertEqual(embed("TEST", db=self.db), 1)
         self.assertEqual(embed("TEST", db=self.db), 0)

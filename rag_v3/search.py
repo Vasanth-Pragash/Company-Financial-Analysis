@@ -4,11 +4,13 @@ import json
 import re
 from collections import Counter
 from math import log
+from pathlib import Path
 
 import numpy as np
 
 from .lookup import ALIASES
-from .store import DATABASE, connect, pages
+from .store import DATABASE, digest, pages
+from .vector_index import open_index, records_for_page
 
 
 def client():
@@ -26,10 +28,11 @@ def tokens(text):
 
 def search_text(page):
     """Keep heading, period, amount and scale together in the retrieval text."""
-    rows = [f"{f['label']} | {f['period']} | {f['raw']} | {f['unit']} | {f.get('kind', 'actual')}"
+    rows = [f"{f['label']} | {f['period']} | {f['raw']} | {f['unit']} | {f.get('kind', 'actual')} | {f['status']}"
             for f in json.loads(page["facts"]) if f["reported"] is not None]
-    return "\n".join([page["source"], page["heading"], page["semantic_summary"] or "", page["markdown"],
-                      *rows, page["body"]]).strip()
+    return "\n".join([page["source"], page["heading"], "Original source text:", page["body"],
+                      "Extracted candidates (verify source):", *rows,
+                      "Model notes (review only):", page["semantic_summary"] or "", page["markdown"]]).strip()
 
 
 def keyword_scores(question, docs):
@@ -53,20 +56,12 @@ def keyword_scores(question, docs):
 def vectors(texts, model, api):
     data = api.embed(model=model, input=texts, truncate=False)["embeddings"]
     array = np.asarray(data, dtype=np.float32)
-    if array.ndim != 2 or len(array) != len(texts) or not np.isfinite(array).all():
+    if array.ndim != 2 or len(array) != len(texts) or not array.shape[1] or not np.isfinite(array).all():
         raise ValueError(f"Incomplete or invalid embeddings from {model}")
-    return array / np.maximum(np.linalg.norm(array, axis=1, keepdims=True), 1e-12)
-
-
-def indexed(docs, db, model):
-    """Partial indexes can still be searched by keyword while a build runs."""
-    con = connect(db)
-    try:
-        existing = {r[0] for r in con.execute("SELECT page_id FROM vectors WHERE model=?", (model,))}
-        return bool(existing) and all(p["page_id"] in existing for p in docs
-                                      if (p["body"] or p["markdown"]).strip())
-    finally:
-        con.close()
+    norm = np.linalg.norm(array, axis=1, keepdims=True)
+    if not np.isfinite(norm).all() or (norm <= 0).any():
+        raise ValueError(f"Zero or invalid embedding norm from {model}")
+    return array / norm
 
 
 def embedding_batches(docs, existing, batch_size=48):
@@ -88,56 +83,133 @@ def embedding_batches(docs, existing, batch_size=48):
         yield pending
 
 
-def embed(company="KVB", *, files=None, db=DATABASE, model="nomic-embed-text"):
-    """Cache chunk vectors per page. Interrupted builds resume on the next call."""
+def chunk_groups(docs):
+    """One shared chunk builder for ingestion, inspection and freshness checks."""
+    docs = {page["page_id"]: page for page in docs}
+    return [records_for_page(docs[page_id], chunks)
+            for batch in embedding_batches(docs.values(), set()) for page_id, chunks in batch]
+
+
+def flat(groups):
+    return [record for group in groups for record in group]
+
+
+def model_revision(api, model):
+    """Ollama lists local model digests; never silently mix known model revisions."""
+    if "cloud" in model.casefold():
+        raise ValueError("Use a locally installed embedding model, not a cloud model.")
+    names = {model, model + ":latest"}
+    for item in api.list()["models"]:
+        if item["model"] in names:
+            details = api.show(model)
+            if details.get("remote_host") or not details.get("modelinfo"):
+                raise ValueError(f"Select a local embedding model with model metadata: {model}")
+            return item.get("digest") or ""
+    raise ValueError(f"Embedding model not installed locally: {model}")
+
+
+def indexed(docs, db, model, backend="chroma"):
+    """An incomplete or stale vector index is not ready for explicit hybrid search."""
+    records = flat(chunk_groups(docs))
+    if not records:
+        return False
+    with open_index(db, model, backend) as index:
+        return index.present(records) == {record.id for record in records}
+
+
+def inspect_embedding_chunks(company="KVB", *, files=None, page_numbers=None,
+                             db=DATABASE, model="nomic-embed-text", backend="chroma"):
+    """Inspect the stored Chroma documents or reconstruct pending/exact inputs locally."""
+    import pandas as pd
+
+    if not Path(db).is_file():
+        raise FileNotFoundError("No existing index. Run ingestion first.")
+    records = flat(chunk_groups(pages(company, files=files, pages=page_numbers, db=db)))
+    with open_index(db, model, backend) as index:
+        present = index.present(records)
+        stored = index.documents(records)
+
+    rows = []
+    for record in records:
+        actual = stored.get(record.id)
+        status = "stored" if record.id in present else "not embedded"
+        if actual is not None and actual != record.text:
+            status = "stored text mismatch; review"
+        metadata = record.metadata
+        rows.append(dict(company=metadata["company"], source=metadata["source"],
+                         page=metadata["page"], chunk=metadata["chunk"], model=model,
+                         backend=backend, semantic_status=metadata["semantic_status"],
+                         vector_status=status, chunk_id=record.id,
+                         text_origin="stored document" if actual is not None else "reconstructed input",
+                         chunk_text=actual if actual is not None else record.text))
+    columns = ["company", "source", "page", "chunk", "model", "backend", "semantic_status",
+               "vector_status", "chunk_id", "text_origin", "chunk_text"]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def pending_batches(groups, existing, size=48):
+    """Batch missing records, keeping each page together for atomic exact-index writes."""
+    pending, count = [], 0
+    for group in groups:
+        missing = [record for record in group if record.id not in existing]
+        if not missing:
+            continue
+        if pending and count + len(missing) > size:
+            yield flat(pending)
+            pending, count = [], 0
+        pending.append(missing)
+        count += len(missing)
+    if pending:
+        yield flat(pending)
+
+
+def embed(company="KVB", *, files=None, db=DATABASE, model="nomic-embed-text", backend="chroma"):
+    """Build only missing or changed vector revisions from existing SQLite evidence."""
+    docs = list(pages(company, files=files, db=db))
+    # Detect changed files before paying for embeddings of outdated cached text.
+    for path, checksum in {(p["path"], p["digest"]) for p in docs}:
+        if not Path(path).is_file() or digest(Path(path)) != checksum:
+            raise ValueError(f"Source changed or is missing. Re-ingest {Path(path).name}.")
+    groups = chunk_groups(docs)
+    records = flat(groups)
+    if not records:
+        return 0
     api = client()
-    con = connect(db)
+    revision = model_revision(api, model)
     count = 0
-    try:
-        existing = {r[0] for r in con.execute("SELECT page_id FROM vectors WHERE model=?", (model,))}
-        # Close the read cursor before writing. SQLite cannot safely commit
-        # against its own still-open reader on a different connection.
-        docs = list(pages(company, files=files, db=db))
-        for batch in embedding_batches(docs, existing):
-            chunks = [chunk for _, group in batch for chunk in group]
-            array = np.vstack([vectors(chunks[i:i+48], model, api) for i in range(0, len(chunks), 48)])
-            offset = 0
-            with con:
-                for page_id, group in batch:
-                    end = offset + len(group)
-                    con.execute("INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
-                                (page_id, model, array[offset:end].tobytes()))
-                    offset = end
-            count += len(batch)
+    with open_index(db, model, backend, create=True, model_digest=revision) as index:
+        existing = index.present(records)
+        for batch in pending_batches(groups, existing):
+            matrix = np.vstack([vectors([r.text for r in batch[i:i+48]], model, api)
+                                for i in range(0, len(batch), 48)])
+            index.put(batch, matrix)
+            count += len({record.page_id for record in batch})
             if count % 100 < len(batch):
-                print(f"  {company} | {count} pages embedded", flush=True)
-    finally:
-        con.close()
+                print(f"  {company} | {count} pages embedded ({backend})", flush=True)
     return count
 
 
-def search(question, docs, *, db=DATABASE, top_k=8, hybrid=False, model="nomic-embed-text"):
+def search(question, docs, *, db=DATABASE, top_k=8, hybrid=False, model="nomic-embed-text",
+           backend="chroma"):
+    if top_k < 1:
+        raise ValueError("top_k must be positive.")
     scores = keyword_scores(question, docs)
     if hybrid:
-        query = vectors(["search_query: " + question], model, client())[0]
-        semantic = np.full(len(docs), -np.inf)
-        con = connect(db)
-        try:
-            for i, p in enumerate(docs):
-                row = con.execute("SELECT embedding FROM vectors WHERE page_id=? AND model=?",
-                                  (p["page_id"], model)).fetchone()
-                if row:
-                    chunks = np.frombuffer(row[0], dtype=np.float32).reshape(-1, len(query))
-                    semantic[i] = (chunks @ query).max()
-                elif (p["body"] or p["markdown"]).strip():
-                    raise LookupError(f"Missing {model} vectors. Run embed() for these files.")
-        finally:
-            con.close()
+        records = flat(chunk_groups(docs))
+        api = client()
+        with open_index(db, model, backend, model_digest=model_revision(api, model)) as index:
+            present = index.present(records)
+            if len(present) != len(records):
+                raise LookupError(f"Missing or stale {backend} vectors. Run embed() for these files.")
+            query = vectors(["search_query: " + question], model, api)[0]
+            hits = index.scores(records, query, top_k)
+        semantic = np.array([hits.get(p["page_id"], -np.inf) for p in docs])
         # Fuse ranks because cosine similarity and BM25 use different scales.
         fused = np.zeros(len(docs))
         for values in (scores, semantic):
-            order = np.argsort(-values)
+            order = np.argsort(-values, kind="stable")
             valid = order[values[order] > 0]
             fused[valid] += 1 / (60 + np.arange(len(valid)))
         scores = fused
-    return [docs[i] for i in np.argsort(-scores)[:top_k] if scores[i] > 0]
+    # Selected page objects are always read from the authoritative SQLite store.
+    return [docs[i] for i in np.argsort(-scores, kind="stable")[:top_k] if scores[i] > 0]

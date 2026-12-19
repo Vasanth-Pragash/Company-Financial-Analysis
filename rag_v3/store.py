@@ -37,6 +37,13 @@ def connect(db=DATABASE):
         CREATE TABLE IF NOT EXISTS vectors(
             page_id INTEGER REFERENCES pages ON DELETE CASCADE, model TEXT,
             embedding BLOB, PRIMARY KEY(page_id,model));
+        -- Optional exact-search cache: old vectors without a fingerprint
+        -- are retained but cannot prove which input was embedded.
+        CREATE TABLE IF NOT EXISTS vector_revisions(
+            page_id INTEGER NOT NULL, model TEXT NOT NULL, revision TEXT NOT NULL,
+            chunks INTEGER NOT NULL, dimension INTEGER NOT NULL, model_digest TEXT NOT NULL,
+            PRIMARY KEY(page_id,model),
+            FOREIGN KEY(page_id,model) REFERENCES vectors(page_id,model) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS semantic_pages(
             page_id INTEGER PRIMARY KEY REFERENCES pages ON DELETE CASCADE,
             config TEXT, status TEXT, summary TEXT, facts TEXT, response TEXT,

@@ -3,6 +3,7 @@
 index*/
 exports*/
 chroma*/
+*.chroma/
 *_index_metadata*.json
 *.sqlite*
 *.db*

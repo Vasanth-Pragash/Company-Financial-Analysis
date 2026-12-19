@@ -15,12 +15,14 @@ def run_ingest(company="KVB", *, folder=None, files=None, fiscal_end=3,
                unit_model=None, vision="auto", vision_models=VISION,
                embed_model=EMBED, force=False, retries=1, strict=False, db=DATABASE,
                semantic=True, text_models=("gemma4:12b", TEXT), workers=2, context=16384,
-               reuse_completed=False, page_numbers=None):
+               reuse_completed=False, page_numbers=None, vector_backend="chroma"):
     """Run extraction, optional model review, page transcription and embeddings."""
     if vision not in {"auto", "selective", "all", "off"}:
         raise ValueError("Choose auto, all or off for vision.")
     if not 1 <= workers <= 4:
         raise ValueError("Choose between 1 and 4 model workers.")
+    if vector_backend not in {"chroma", "sqlite"}:
+        raise ValueError("Choose vector_backend='chroma' or 'sqlite'.")
     if page_numbers is not None and (not semantic or not files):
         raise ValueError("Select a file and enable semantic reading for page_numbers.")
     if vision != "off" and not vision_models:
@@ -82,6 +84,7 @@ def run_ingest(company="KVB", *, folder=None, files=None, fiscal_end=3,
     # Embeddings include the raw text, normalized rows and saved visual reading.
     # A stopped job resumes from the first page without vectors.
     if embed_model:
-        print(f"{company} | Embedding with {embed_model}")
-        summary["embedded_pages"] = embed(company, files=files, db=db, model=embed_model)
+        print(f"{company} | Embedding with {embed_model} into {vector_backend}")
+        summary["embedded_pages"] = embed(company, files=files, db=db, model=embed_model,
+                                          backend=vector_backend)
     return summary

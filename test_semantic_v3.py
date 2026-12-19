@@ -49,7 +49,7 @@ class SemanticTests(unittest.TestCase):
 
     def fake_api(self):
         api = Mock()
-        api.list.return_value = {"models": [{"model": "qwen3:14b"}, {"model": "gemma4:12b"}]}
+        api.list.return_value = {"models": [{"model": "qwen3:14b"}, {"model": "gemma4:12b"}, {"model": "nomic-embed-text:latest", "digest": "test-digest"}]}
         api.show.return_value = {"modelinfo": {"model.context_length": 32768}}
         def answer(**kwargs):
             prompt = kwargs["messages"][1]["content"]

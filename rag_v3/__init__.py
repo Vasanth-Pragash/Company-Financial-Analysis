@@ -7,14 +7,16 @@ from .excel import export_excel
 from .lookup import lookup, requested
 from .pipeline import run_ingest
 from .reader import ask
-from .search import embed
+from .search import embed, inspect_embedding_chunks
 from .store import ingest, pages
 
 
 def answer_question(question, company="KVB", *, files=None, mode="auto", excel=None, **options):
     """Use source cells for lookups and exports. Use Ollama for analysis."""
     plan = requested(question)
-    plan.update(options)
+    # Retrieval options belong to ask(), not to structured lookups or exports.
+    reader_only = {"model", "context", "top_k", "overflow", "embed_model", "vector_backend", "progress"}
+    plan.update({key: value for key, value in options.items() if key not in reader_only})
     if excel or re.search(r"\b(?:excel|xlsx)\b", question, re.I):
         output = excel or datetime.now().strftime("Financials_%Y%m%d_%H%M%S.xlsx")
         return export_excel(output, company=company, files=files, **plan)
