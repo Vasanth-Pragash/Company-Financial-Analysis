@@ -48,6 +48,9 @@ def connect(db=DATABASE):
             page_id INTEGER PRIMARY KEY REFERENCES pages ON DELETE CASCADE,
             config TEXT, status TEXT, summary TEXT, facts TEXT, response TEXT,
             error TEXT, calls INTEGER, seconds REAL);
+        CREATE TABLE IF NOT EXISTS selective_pages(
+            page_id INTEGER PRIMARY KEY REFERENCES pages ON DELETE CASCADE,
+            config TEXT, route TEXT, quality TEXT, details TEXT);
     """)
     return con
 
@@ -167,7 +170,7 @@ def pages(company="KVB", *, files=None, pages=None, db=DATABASE):
     con = connect(db)
     try:
         docs = [dict(r) for r in con.execute("SELECT * FROM files ORDER BY company,source")
-                if r["company"] in companies and (not requested or r["source"] in requested)]
+                if (not companies or r["company"] in companies) and (not requested or r["source"] in requested)]
         missing = (set(companies) - {r["company"] for r in docs}) | (set(requested) - {r["source"] for r in docs})
         if missing or not docs:
             raise LookupError(f"Not indexed for this selection: {missing}. Run injest_v3 first.")
@@ -176,20 +179,28 @@ def pages(company="KVB", *, files=None, pages=None, db=DATABASE):
                               metadata,markdown,vision_model,vision_status,vision_facts,
                               s.config AS semantic_config,s.status AS semantic_status,
                               s.summary AS semantic_summary,s.facts AS semantic_facts,
-                              s.error AS semantic_error
+                              s.error AS semantic_error,
+                              e.config AS selective_config,e.route AS selective_route,
+                              e.quality AS selective_quality,e.details AS selective_details
                        FROM pages p JOIN artifacts a ON p.id=a.page_id
                        LEFT JOIN semantic_pages s ON s.page_id=p.id
+                       LEFT JOIN selective_pages e ON e.page_id=p.id
                        WHERE file_id=? ORDER BY page"""
             for row in con.execute(query, (doc["id"],)):
                 if not numbers or row["page"] in numbers:
                     data = {**doc, **dict(row), **json.loads(row["metadata"])}
-                    if row["semantic_status"] == "complete":
+                    data["native_facts"] = row["facts"]
+                    if row["semantic_status"] in {"complete", "review", "partial", "native"}:
                         from .semantic import merge_facts
                         combined = merge_facts(json.loads(row["facts"]), json.loads(row["semantic_facts"]))
                         data["facts"] = json.dumps(combined, ensure_ascii=False)
-                    elif row["vision_facts"] != "[]":
+                    elif not row["selective_config"] and row["vision_facts"] != "[]":
                         combined = json.loads(row["facts"]) + json.loads(row["vision_facts"])
                         data["facts"] = json.dumps(combined, ensure_ascii=False)
+                    if row["selective_config"]:
+                        # The old vision artifact remains on disk for audit,
+                        # but must not silently contaminate the new reading.
+                        data["markdown"] = ""
                     yield data
     finally:
         con.close()

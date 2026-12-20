@@ -1,39 +1,50 @@
-# Company Financial Analysis
+# Company Financial Analysis — V3
 
-Local LLM-powered financial document research, structured financial extraction and Excel exports. Designed for analysts working with annual reports, investor presentations and earnings-call transcripts.
+**Local, source-grounded financial research across companies, documents and reporting periods.**
 
-**Original author and maintainer: Vasanth Pragash**
+Company Financial Analysis is a Python/Jupyter research application that transforms company filings, investor presentations and earnings-call transcripts into a searchable evidence index. It combines deterministic financial extraction with selective local-model processing and hybrid retrieval, allowing analysts to ask natural-language questions without manually choosing a ticker or filename.
 
-## Features
+**Original author and maintainer:** Vasanth Pragash
 
-- Native PDF layout and table extraction, plus local Ollama-assisted reading of each page.
-- Incremental SQLite source and financial evidence storage, with a separate rebuildable ChromaDB HNSW vector index.
-- Financial units and period normalization, including Indian lakhs/crores, millions, thousands, percentages and per-share amounts.
-- Hybrid retrieval, keyword search, full-document text reading and original-page vision queries.
-- Excel exports of metrics and financial statements, including raw and normalized figures, evidence and reconciliation checks.
-- No remote model API or API key required by the supplied code.
+## What V3 does
 
-## Architecture
+- Automatically discovers indexed companies, resolves ticker/name aliases and selects relevant documents from the question.
+- Answers financial metric and statement requests, including multi-period peer comparisons and deterministic rankings using source-backed values.
+- Decomposes research questions into independent company/metric/period retrieval tasks, then synthesizes cited subanswers when local generation is needed.
+- Extracts native text, tables and selected chart evidence; uses offline OCR and a local vision model for unresolved visual material rather than sending every page to a model.
+- Combines SQLite financial evidence, BM25 keyword retrieval, document/period scoring and local ChromaDB vector search. Keyword and structured retrieval remain available without vectors.
+- Retains source filenames, page/slide/sheet locations, printed amounts, units, fiscal periods, scope and review status for verification.
+- Exports structured financials to Excel and supports read-only DCF-template inspection and evidence staging in a new workbook copy.
+
+This is a local research tool, not a fully automated DCF engine or an independently audited financial-data provider. Verify extracted values and interpretations against original filings before using them in an investment or valuation model.
+
+## Architecture at a glance
 
 ```mermaid
 flowchart TD
-    A[Company documents] --> B[Native text and layout]
-    A --> C[Ollama page reading]
-    B --> D[SQLite source evidence]
-    C --> D
-    D --> E[Chroma vector index]
-    D --> F[Structured lookup and keyword search]
-    E --> G[Hybrid retrieval]
-    F --> G
-    G --> H[Research answers]
-    F --> I[Financial exports]
+    A[Company source documents] --> B[Native text and financial layout extraction]
+    B --> C[Selective layout routing]
+    C -->|Native and OCR evidence| D[(SQLite evidence store)]
+    C -->|Unresolved visual regions| E[Local Ollama vision]
+    E --> D
+    D --> F[Text chunks and local embeddings]
+    F --> G[(ChromaDB vector index)]
+    Q[Natural-language question] --> P[Company, metric, period and task planning]
+    P --> S[Structured lookup and financial comparison]
+    D --> S
+    P --> R[Multi-shot hybrid retrieval]
+    D --> R
+    G --> R
+    R --> H[Local reading and cited synthesis]
+    S --> O[Financial tables, rankings and Excel]
+    H --> U[Research answer and source pages]
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for source revisions, index recovery, local deployment boundaries and the earnings-event roadmap. The native and model-assisted results remain separate. Malformed or token-limited responses are retried using smaller overlapping page regions. Unresolved pages remain flagged and retryable. An LLM reading is a candidate for review, not an assurance of correctness. Unverified and conflicting readings retain raw evidence but have blank numeric fields in lookups and Excel. Never treat native parsed figures as independently audited; reconcile them against the original source before valuation. Full-document mode batches long files to respect the model context limit, and may lose information during synthesis.
+[ARCHITECTURE.md](ARCHITECTURE.md) describes the implemented modules, data model, ingestion and query workflows, failure recovery, verification safeguards and deployment limitations. SQLite is the source-evidence store; ChromaDB is a rebuildable vector index. No external model API key is required when using the configured local Ollama models.
 
-## Quick start without an LLM
+## Quick start (Windows PowerShell)
 
-Use Python 3.11 or newer. From the project folder, create an environment and install the dependencies. On Windows PowerShell:
+From the repository root, use Python 3.11 or newer and the project's own virtual environment.
 
 ```powershell
 python -m venv .venv
@@ -41,69 +52,204 @@ python -m venv .venv
 .\.venv\Scripts\python.exe demo.py
 ```
 
-The demo creates a fictional company CSV, runs native ingestion, retrieves revenue and profit, and writes an example Excel workbook. FY25 revenue is INR 12.5 million (12,500,000 rupees). No real annual reports or existing databases are included.
+The offline demo creates fictional `DEMO_documents/` data, builds its local evidence index, retrieves revenue and profit, and exports an Excel workbook. FY25 fictional revenue is INR 12.5 million (12,500,000 rupees). No Ollama connection is necessary for this example. Real source documents and generated databases are not bundled with the repository.
 
-## Run with Ollama and your own documents
+For Jupyter, optionally install the notebook application into the same environment:
 
-1. Install and start [Ollama](https://ollama.com/). Check installed models with `ollama list`. The included configuration supports `qwen3:14b`, `qwen3-vl:8b` and `nomic-embed-text`, among other configurable models. Download any selected models separately using `ollama pull MODEL`.
-2. Run `python check_ollama_v3.py` in your environment. It uses synthetic examples if local report fixtures are absent and records connection/extraction test outcomes in `index_v3/`.
-3. Add your own files in `TICKER_documents/` folders, such as `ACME_documents/`. Supported native formats include PDF, PPTX, Excel, CSV, DOCX and text. Rendering slides requires LibreOffice or a PDF export.
-4. Open `injest_v3.ipynb` in Jupyter or VS Code, select the Python environment, adjust models, company selection and fiscal year-end, and run the cells. The notebook reads all companies first, then builds the Chroma vector index as a separate stage. Use `vision="auto"` for selective page images or `vision="all"` for every PDF page. Set `workers=1` if GPU memory is constrained. Use `reuse_completed=True` to preserve completed reads during a recovery run, or `False` to refresh with changed settings.
-5. Open `query_v3.ipynb`. Change the company, metric and filename to your own sources. Use the export examples to create a new workbook.
-
-If Jupyter is not already installed, install it with `python -m pip install notebook` in the same environment. Run `python -m notebook` from the project folder.
-
-## Python API example
-
-After running `python demo.py`:
-
-```python
-from rag_v3 import lookup, export_excel
-
-# Read the normalized and printed amounts for the fictional company.
-rows = lookup("DEMO", metrics="Revenue", periods="FY25")
-print(rows[["label", "raw", "unit", "base", "status"]])
-
-# Writes a new file under exports_v3. Existing files are not overwritten.
-export_excel("Demo_revenue.xlsx", company="DEMO", metrics="Revenue")
+```powershell
+.\.venv\Scripts\python.exe -m pip install notebook
+.\.venv\Scripts\python.exe -m notebook
 ```
 
-More examples are in the notebooks. To retry one page, pass its exact filename and `page_numbers=[50]` to `run_ingest()`; disable embeddings temporarily with `embed_model=None`. `ask()` supports `mode="full"` for selected document text without embeddings, and `mode="vision"` for original PDF images. These modes require a configured local language model.
+Alternatively, open the notebooks in PyCharm or VS Code and select `.venv\Scripts\python.exe` as their interpreter/kernel. On macOS or Linux use `.venv/bin/python` in place of the Windows executable.
 
-## Project structure
+**After changing the source code or pulling an update, restart the notebook kernel and rerun the setup cell.** Python modules already loaded in a long-lived kernel do not automatically expose newly added functions. The query notebook prints its interpreter and `rag_v3` package path to make this easy to diagnose.
+
+## Use your own financial documents
+
+### 1. Prepare documents
+
+Create one folder per company in the repository root. The directory name before `_documents` becomes the company identifier. Nested document folders are supported.
+
+```text
+Company-Financial-Analysis/
+├── ACME_documents/
+│   ├── ACME Annual Report 2025-2026.pdf
+│   ├── ACME Investor Presentation Q1 FY26.pdf
+│   └── ACME Earnings Call Q1 FY26.pdf
+├── PEER_documents/
+│   └── PEER Annual Report 2025-2026.pdf
+├── injest_v3.ipynb
+├── query_v3.ipynb
+└── rag_v3/
+```
+
+Supported formats: PDF, PPTX, XLSX, XLS, CSV, DOCX, TXT and Markdown. Older PPT files require LibreOffice conversion; PDF or PowerPoint vision reading needs an original PDF or a working slide-to-PDF converter. Meaningful company names, document types and dates in filenames improve automatic routing. Set each company's fiscal year-end when it differs from the default March (month `3`).
+
+### 2. Install local models (optional)
+
+Install and start [Ollama](https://ollama.com/). The current notebook configuration uses these model tags:
+
+| Model | Purpose |
+| --- | --- |
+| `gemma4:12b` | Default selective-ingestion visual model |
+| `qwen3:14b` | Query planning and narrative research |
+| `nomic-embed-text` | Text embeddings, used consistently at index and query time |
+| `qwen3-vl:8b` | Optional original-page vision reading |
+
+Install the models needed for your intended workflow using `ollama pull MODEL`, and check them with `ollama list`. Model downloads and dependency installation may require internet access. The supplied Python client uses `127.0.0.1:11434`; configured local models and document processing run locally. Choose models appropriate for your hardware, not necessarily the defaults.
+
+Optional live-model diagnostic:
+
+```powershell
+.\.venv\Scripts\python.exe check_ollama_v3.py
+```
+
+This uses an isolated temporary index and reports extraction, unit-review, hybrid retrieval and vision test results in `index_v3/ollama_check.json`. It is not necessary on every ingestion run. Inspect any reported failures rather than assuming the chosen model can read every layout.
+
+### 3. Ingest once, then update incrementally
+
+Open [`injest_v3.ipynb`](injest_v3.ipynb) (the original filename spelling is intentional). It discovers all `*_documents/` directories. Review `companies`, `fiscal_end` and the settings before running.
+
+The notebook runs native extraction and selective enrichment for the selected corpus first, then builds missing/changed text embeddings in a separate phase. The default is one visual model and one active GPU request, to reduce model switching on a single GPU. Native extraction, OCR and selective recovery are reusable when a run stops.
+
+| Setting | Notebook default | Meaning |
+| --- | --- | --- |
+| `strategy` | `"selective"` | Native-first processing; `"exhaustive"` retains the older all-page reader |
+| `semantic` / `vision` | `True` / `"auto"` | Process unresolved visuals; `vision="all"` is a diagnostic visual pass, `"off"` disables model vision |
+| `vision_models` | `["gemma4:12b"]` | First available configured local visual model in selective mode |
+| `workers` | `1` | Selective mode runs sequential model requests; worker parallelism applies to exhaustive mode |
+| `context` | `8192` | Ingestion model context budget, in tokens |
+| `output_tokens` / `retry_output_tokens` | `2048` / `4096` | Normal and larger output allowances for dense regions or one retry |
+| `max_side` | `1600` | Maximum rendered crop dimension in pixels |
+| `visual_request_timeout` | `180` | HTTP timeout per visual request, in seconds; not a corpus time limit |
+| `embed_model` / `vector_backend` | `"nomic-embed-text"` / `"chroma"` | Text embedding model and selected vector backend; `"sqlite"` is optional exact search |
+| `force` / `refresh_enrichment` | `False` / `False` | Reuse valid native and selective checkpoints; opt in to reprocessing |
+
+There are no visual-page, region-count, file, corpus-call or elapsed-time content quotas in the selective strategy. Dense regions are split where practical; a chunk gets at most two visual attempts before static page recovery. Usable partial readings and raw response audits are retained. Offline OCR uses installed Tesseract or Windows OCR when available, with no automatic OCR downloads. If static recovery cannot read a visual, the page remains flagged. Runtime depends on corpus size, document complexity, GPU/model speed and embedding workload; there is no guaranteed completion time.
+
+For entirely offline ingestion, set `use_ollama = False` in the notebook. This disables model vision and embeddings while retaining native extraction and available CPU/OCR recovery. No GPU is needed for deterministic lookup and offline keyword retrieval.
+
+Python equivalents:
+
+```python
+from rag_v3 import run_ingest_batch, embed
+
+# Separate extraction from vector building, as in the ingestion notebook.
+run_ingest_batch(
+    ["ACME", "PEER"],
+    fiscal_end={"ACME": 3, "PEER": 12},
+    strategy="selective", vision="auto", embed_model=None,
+)
+embed(["ACME", "PEER"], model="nomic-embed-text", backend="chroma")
+```
+
+### 4. Ask questions
+
+Open [`query_v3.ipynb`](query_v3.ipynb), select the project kernel and run the setup cell. Edit the question only. Company/file arguments are optional, not required for everyday use.
+
+```python
+from rag_v3 import answer_question, inspect_retrieval
+
+# Examples assume the relevant companies and reports have been ingested.
+answer_question("Compare NIM, ROE, ROA and gross NPA across all indexed banks for Q1-Q4 FY26 and rank them")
+answer_question("What is the latest balance sheet for Aurobindo Pharma?")
+answer_question("Explain the change in KVB's loan growth and margin from FY24 to FY26")
+
+# Explicitly request structured results only; no model planning or generation.
+frame = answer_question(
+    "Compare NIM and ROE of KVB, CUB and ICICI Bank in Q1-Q2 FY26",
+    mode="data", llm=False,
+)
+
+# Inspect independent retrieval tasks, selected sources and pages offline.
+audit = inspect_retrieval(
+    "Compare NIM and ROE of KVB and CUB in Q1-Q2 FY26",
+    mode="search", llm=False,
+)
+```
+
+The planner resolves the indexed company catalog, metric aliases, fiscal ranges, document types and exact-page requests. If no company is identifiable, it can infer the indexed bank universe for banking metrics or search the broader indexed corpus, with scope notes. Unknown or unavailable data is not fabricated.
+
+| Query mode | Behavior |
+| --- | --- |
+| `auto` (default) | Use structured extraction or deterministic comparison when sufficient; otherwise use focused source retrieval and optional local generation. Current vectors are used where available, with keyword/direct-evidence fallback. |
+| `data` | Structured table or comparison DataFrame only; missing or unresolved values are exposed. |
+| `search` | BM25, metadata and direct source evidence, without query embeddings. |
+| `hybrid` | Hybrid keyword/metadata/direct and vector retrieval; requires matching current vectors for the selected pages. |
+| `full` | Read selected full indexed document pages, subject to context batching. |
+| `vision` | Read original selected PDF/PowerPoint pages with a suitable visual model. |
+
+`llm=False` disables model-based question planning and answer generation for `answer_question()`/`inspect_retrieval()`. Select `mode="search"` as well to avoid embedding-model calls. In `mode="data"`, the engine does not invoke Ollama. `top_files=10` and `top_k=8` are **per retrieval task**, not a limit across the entire question; the structured comparison path is not restricted by these retrieval budgets. The notebook's `context=16384` is the query-model context setting. `show_retrieval=False` suppresses progress messages. Optional `rerank_model` accepts a locally cached sentence-transformers cross-encoder if separately installed; the code falls back to rank fusion if unavailable.
+
+Peer comparisons use `Decimal` values and rank each metric/period independently. NPA percentages are distinct from NPA amounts; flow/quarter/annual figures, currencies and scopes must be comparable. Missing, conflicting and review-only values are not ranked, while incomplete peer groups and unconfirmed scope produce provisional ranks. Source citations use physical PDF page positions (which may differ from printed page numbers), slide or sheet locations. Do not interpret a valid citation label as independent verification of every generated claim.
+
+### 5. Inspect evidence and export
+
+```python
+from rag_v3 import lookup, export_excel, inspect_enrichment, inspect_embedding_chunks
+
+# Works after the offline demo.
+rows = lookup("DEMO", metrics="Revenue", periods="FY25")
+print(rows[["label", "raw", "unit", "base", "status"]])
+export_excel("Demo_revenue.xlsx", company="DEMO", metrics="Revenue")
+
+# Optional page-level audits; replace identifiers with indexed ones.
+inspect_enrichment("ACME", page_numbers=[1])
+inspect_embedding_chunks("ACME", page_numbers=[1], backend="chroma")
+```
+
+`lookup()` preserves review flags and raw readings; normalized numeric fields remain blank for ambiguous, model-only or conflicting candidates. `base` is the reported value times its unit multiplier (e.g., INR million to rupees; a percentage to a fraction). Excel exports include financial sheets, an `Inputs` sheet, source fingerprints and `Coverage`; statement identities are included in `Checks` when comparable rows exist. Existing destination files are protected from overwrite. Use `answer_question()` with an explicit Excel request or `export_excel()` to create structured financial workbooks; the peer ranking DataFrame can also be inspected directly.
+
+DCF bridge helpers: `inspect_dcf_template`, `read_template_range`, `export_evidence_to_workbook` and `ask_about_model_assumption`. The evidence staging helper creates a new copy with `RAG_Selected_Files` and `RAG_Evidence` sheets without intentionally changing the original valuation assumptions or formulas. It does not automatically map approved data to model inputs. Bring your own workbook template; none is included.
+
+## Storage, updates and recovery
+
+| Path | Purpose |
+| --- | --- |
+| `*_documents/` | Original local source documents |
+| `index_v3/financial_v3.sqlite` | Authoritative evidence cache, extraction audit and page checkpoints |
+| `index_v3/financial_v3.chroma/` | Derived persistent local ChromaDB HNSW cosine index |
+| `exports_v3/` | New structured Excel workbooks |
+
+Normal reruns skip unchanged files and cached current-policy page reads. Changed source files need re-ingestion. `refresh_enrichment=True` deliberately revisits selected pages; `force=True` rebuilds native extraction for selected files. To inspect/retry a page, select the exact company/filename with `page_numbers=[...]`, optionally disable embeddings during the retry, then re-embed affected files. Keep backup copies of original data. Do not delete SQLite to rebuild Chroma.
+
+After an unchanged source corpus receives query-code updates, restart the notebook kernel; no re-ingestion is normally needed. For missing/stale vectors, run `embed(...)` from cached evidence. If an embedding model revision is incompatible, archive the derived `.chroma` directory before rebuilding or choose a distinct model tag. Old vector revisions can occupy disk even when excluded from retrieval. The optional `sqlite` vector backend requires `backend="sqlite"` on embedding and `vector_backend="sqlite"` on query.
+
+## Repository layout
 
 | File or folder | Purpose |
 | --- | --- |
-| `injest_v3.ipynb` | Configure and run the ingestion pipeline |
-| `query_v3.ipynb` | Query, inspect evidence and export financials |
-| `rag_v3/` | Reusable Python modules |
-| `demo.py` | Fictional, offline end-to-end example |
-| `check_ollama_v3.py` | Real local Ollama diagnostics |
-| `test_rag_v3.py`, `test_semantic_v3.py` | Regression tests, including simulated model responses |
-| `requirements-v3.txt` | Python dependencies |
+| [`injest_v3.ipynb`](injest_v3.ipynb), [`query_v3.ipynb`](query_v3.ipynb) | Main user workflows: build and question the index |
+| [`rag_v3/`](rag_v3/) | Application modules, including current selective ingestion and query orchestration |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Implementation and design reference |
+| [`demo.py`](demo.py) | Offline fictional-data example |
+| [`check_ollama_v3.py`](check_ollama_v3.py) | Optional real local-model diagnostics |
+| `test_rag_v3.py`, `test_semantic_v3.py`, `test_selective_v3.py`, `test_query_v3.py` | Regression tests |
+| [`requirements-v3.txt`](requirements-v3.txt) | Python dependencies |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CITATION.cff`](CITATION.cff), [`LICENSE`](LICENSE) | Contribution, attribution and license information |
 
-Generated data stays local under `*_documents/`, `index_v3/` and `exports_v3/`. `index_v3/financial_v3.sqlite` stores source evidence and `index_v3/financial_v3.chroma/` stores the vector index. These folders are ignored by Git. Never commit proprietary source documents, generated financial data, notebook outputs, credentials or personal file paths.
-
-## Testing and limitations
+## Testing
 
 ```powershell
-python -m unittest -v test_rag_v3 test_semantic_v3
+.\.venv\Scripts\python.exe -m unittest -v test_rag_v3 test_semantic_v3 test_selective_v3 test_query_v3
 ```
 
-Tests requiring specific real annual reports are skipped if those reports are absent. The offline suite does not establish real-model accuracy; run the Ollama diagnostic with your chosen models and inspect outputs. Results may vary with document layout, OCR, selected model and financial terminology. This is research software and is not investment advice. Automatically extracted figures require independent verification before use in valuation models.
+Regression checks exercise deterministic extraction, unit and period handling, source provenance, Excel output, selective visual/OCR routing and recovery, index revisions, query planning, partial-vector fallback and peer comparisons. Tests that require specific local real reports or an existing index can be skipped if those fixtures are absent. Simulated model responses test control flow, not actual LLM accuracy. Use the live-model diagnostic and independently check selected source pages on your hardware.
 
-## Credit and contributions
+## GitHub publishing checklist
 
-Created and maintained by **Vasanth Pragash**. If you use this project in research, software or a publication, please credit the original project and link to its repository. See `CITATION.cff` for citation details. Contributions and bug reports are welcome via issues and pull requests. The maintainer reviews and decides which changes to merge into the official repository.
+- Include both notebooks, all of `rag_v3/` (including newly added modules), the tests, requirements, README and architecture documents. Committing notebooks without their imported modules will break a fresh checkout.
+- Clear notebook outputs and inspect any notebook source examples before publishing; outputs can contain proprietary financial excerpts, local paths and logs. The `.gitignore` excludes source document libraries, database/vector indexes, exports, virtual environments and common credentials; it does **not** scrub outputs inside tracked notebooks.
+- Do not commit experimental scratch notebooks, private source documents, generated indexes/workbooks, credentials or model weights. Review `git status` and `git diff --cached --stat` before committing.
+- Test a fresh kernel with your project's environment. A fresh clone needs its own documents and local index built from those documents.
 
-Copyright (c) 2026 Vasanth Pragash. See the repository's `LICENSE` for the software license. Third-party dependencies remain under their respective licenses, including PyMuPDF (AGPL or commercial licensing). This project does not grant rights to third-party source documents or model weights.
+## Deployment and limitations
 
-Excel exports include a `Coverage` sheet with completed, failed and pending model page counts for selected sources. Completion and reconciliation checks do not establish source accuracy.
+V3 is a single-machine, single-writer research application using local persistent storage. It is not yet a secured multi-user service, an automated financial-data warehouse, a web API, a point-in-time backtesting engine or a production valuation engine. File types, OCR availability, model quality, layouts and terminology affect accuracy. Retrieval can miss relevant evidence, and synthesis can omit or misinterpret details. Source verification remains essential. See [ARCHITECTURE.md](ARCHITECTURE.md#deployment-boundary-and-roadmap) for future deployment and earnings-event research design.
 
-### Optional embedding inspection
+## Credit and license
 
-Use `inspect_embedding_chunks(company, files=filename, page_numbers=[1])` in the query notebook to view the exact stored Chroma documents or reconstructed pending inputs without calling Ollama. Compare inputs with original pages and extracted facts. Stored vectors do not establish source accuracy. Do not commit private notebook outputs.
+Created and maintained by **Vasanth Pragash**. If using this project in research, software or a publication, please credit the project and link to its repository; see [`CITATION.cff`](CITATION.cff). Contributions and bug reports are welcome; see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
-### Upgrade or rebuild the vector index
-
-Install the updated requirements, then use the vector-index cell or `embed(company, backend="chroma")` against the existing SQLite database. No generative rereading or deletion of the old database is required. The Chroma index is built at a new location. Old unversioned SQLite vectors are not trusted as current input and remain untouched by the default Chroma build. Use the optional SQLite exact backend only if explicitly selected for both embedding and query.
+Copyright (c) 2026 Vasanth Pragash. See [`LICENSE`](LICENSE) for the repository license. Third-party dependencies and model weights retain their own licenses, including PyMuPDF's AGPL/commercial licensing options. This repository does not grant rights to third-party source documents or model weights.

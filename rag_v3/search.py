@@ -13,13 +13,13 @@ from .store import DATABASE, digest, pages
 from .vector_index import open_index, records_for_page
 
 
-def client():
+def client(timeout=600):
     import httpx
     from ollama import Client
     # Keep local documents off proxies. Fail quickly if the server is down,
     # but allow slow model loads on the first generation.
     return Client(host="http://127.0.0.1:11434", trust_env=False,
-                  timeout=httpx.Timeout(600, connect=5))
+                  timeout=httpx.Timeout(timeout, connect=5))
 
 
 def tokens(text):
@@ -28,11 +28,26 @@ def tokens(text):
 
 def search_text(page):
     """Keep heading, period, amount and scale together in the retrieval text."""
-    rows = [f"{f['label']} | {f['period']} | {f['raw']} | {f['unit']} | {f.get('kind', 'actual')} | {f['status']}"
-            for f in json.loads(page["facts"]) if f["reported"] is not None]
+    rows = evidence_rows(page)
     return "\n".join([page["source"], page["heading"], "Original source text:", page["body"],
                       "Extracted candidates (verify source):", *rows,
-                      "Model notes (review only):", page["semantic_summary"] or "", page["markdown"]]).strip()
+                      "Additional table/visual readings (review only):", page["semantic_summary"] or "", page["markdown"]]).strip()
+
+
+def evidence_rows(page):
+    """Retain nonnumeric/failed-validation readings as raw review evidence.
+
+    A text embedding never approves a financial input. lookup() continues to
+    withhold model-only values, even if they match a printed number.
+    """
+    rows = []
+    for f in json.loads(page["facts"]):
+        raw = str(f.get("raw") or "").strip()
+        if not raw:
+            continue
+        rows.append(f"{f['label']} | {f.get('period') or f.get('heading', '')} | {raw} | "
+                    f"{f.get('unit', '')} | {f.get('kind', 'actual')} | {f.get('status', '')}")
+    return list(dict.fromkeys(rows))
 
 
 def keyword_scores(question, docs):
@@ -64,6 +79,34 @@ def vectors(texts, model, api):
     return array / norm
 
 
+def document_chunks(page, size=1400, overlap=180):
+    """Bounded, overlapping text chunks; prefer line and word boundaries.
+
+    A source header on every chunk preserves company/period context for tables
+    and chart notes, without a separate image index or query-time extraction.
+    """
+    prefix = f"search_document: {page['source']} | {page['location']} | "
+    prefix = prefix[:300]
+    text = re.sub(r"[ \t]+", " ", search_text(page))
+    text = re.sub(r"\n[ \n]+", "\n", text).strip()
+    budget = max(256, size - len(prefix))
+    start = 0
+    while start < len(text):
+        end = min(start + budget, len(text))
+        if end < len(text):
+            boundary = text.rfind("\n", start + budget // 2, end)
+            if boundary <= start:
+                boundary = text.rfind(" ", start + budget // 2, end)
+            if boundary > start:
+                end = boundary + 1
+        yield prefix + text[start:end].strip()
+        if end == len(text):
+            break
+        next_start = max(start + 1, end - min(overlap, budget // 3))
+        boundary = re.search(r"\s", text[next_start:end])
+        start = next_start + boundary.end() if boundary else next_start
+
+
 def embedding_batches(docs, existing, batch_size=48):
     """Group chunks across pages to reduce HTTP round trips."""
     pending = []
@@ -71,9 +114,7 @@ def embedding_batches(docs, existing, batch_size=48):
     for p in docs:
         if p["page_id"] in existing or not (p["body"] or p["markdown"] or p["semantic_summary"]).strip():
             continue
-        body = re.sub(r"\s+", " ", search_text(p))
-        chunks = list(dict.fromkeys("search_document: " + body[i:i+1400]
-                                    for i in range(0, len(body), 1180)))
+        chunks = list(dict.fromkeys(document_chunks(p)))
         if pending and size + len(chunks) > batch_size:
             yield pending
             pending, size = [], 0

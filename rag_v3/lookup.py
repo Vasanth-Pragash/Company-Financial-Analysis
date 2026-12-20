@@ -20,20 +20,28 @@ STATEMENTS = {
 ALIASES = {
     "nim": ("net interest margin", "net interest margins"),
     "nii": ("net interest income",),
-    "roe": ("return on equity", "standalone return on equity"),
+    "roe": ("return on equity", "standalone return on equity", "consolidated return on equity", "return on average equity"),
     "roa": ("return on assets", "return on asset", "return on average assets"),
     "eps": ("earnings per share", "basic earnings per share", "diluted earnings per share"),
-    "net profit": ("pat", "profit after tax", "profit for the year"),
+    "net profit": ("pat", "profit after tax", "profit for the year", "profit for the period"),
     "capital": ("share capital", "paid up capital"),
     "cost of funds": ("cost of fund",),
     "cost of deposits": ("cost of deposit",),
-    "gnpa": ("gross npa",), "nnpa": ("net npa",),
-    "crar": ("capital adequacy ratio",), "pcr": ("provision coverage ratio",),
+    "gnpa": ("gross npa", "gross npa ratio", "gnpa ratio", "gross non performing assets", "gross non performing asset ratio", "gross non performing assets ratio"),
+    "nnpa": ("net npa", "net npa ratio", "nnpa ratio", "net non performing assets", "net non performing asset ratio", "net non performing assets ratio"),
+    "crar": ("capital adequacy ratio", "car"), "pcr": ("provision coverage ratio",),
     "rwa": ("risk weighted assets",), "operating profit": ("ppop",),
     "deposits": ("total deposits",), "advances": ("total advances", "credit"), "interest earned": (),
     "other income": (), "total income": (), "operating expenses": ("opex",),
     "yield on advances": (), "borrowings": (), "investments": (), "fixed assets": (),
-    "revenue": (), "ebitda": (), "dividend paid": (), "net income": (),
+    "revenue": ("sales", "net sales", "income from operations", "topline"), "ebitda": (), "dividend paid": (), "net income": (),
+    "pbt": ("profit before tax",), "npm": ("net profit margin",),
+    "casa": ("casa ratio", "current account savings account"),
+    "lcr": ("liquidity coverage ratio",), "cet1": ("common equity tier 1",),
+    "fcf": ("free cash flow",), "gross margin": ("gross profit margin",),
+    "operating margin": ("ebit margin",), "ebitda margin": (),
+    "cash flow from operations": ("operating cash flow", "cash from operating activities", "cfo"),
+    "capex": ("capital expenditure", "purchase of fixed assets"),
 }
 
 
@@ -58,9 +66,25 @@ def requested(question):
         kinds = list(STATEMENTS)
     regex = r"\b(?:[QH][1-4]\s*[- ]?\s*(?:FY)?\s*'?\d{2,4}|FY\s*'?\d{2,4}(?:\s*[-/]\s*\d{2,4})?|\d{1,2}[./-]\d{1,2}[./-]\d{4}|20\d{2}\s*[-/]\s*(?:20)?\d{2}|20\d{2})\b"
     dates = re.findall(regex, question, re.I)
-    scope = next((s for s in ("consolidated", "standalone") if s in q), None)
+    scopes = [s for s in ("consolidated", "standalone") if s in q]
+    scope = scopes[0] if len(scopes)==1 else None
     quoted = re.findall(r'"([^"]+)"', question)
-    return dict(statements=kinds, metrics=[] if kinds else quoted or mentioned(ALIASES),
+    # Prefer the longest overlapping metric name, e.g. net profit margin
+    # is not a request for both net profit and its margin.
+    spans = []
+    for key, aliases in ALIASES.items():
+        for alias in (key, *aliases):
+            spans.extend((m.start(),m.end(),key) for m in re.finditer(r"(?<!\w)"+re.escape(alias)+r"(?!\w)",q))
+    selected = []
+    occupied = set()
+    for start,end,key in sorted(spans,key=lambda s:(s[0]-s[1],s[0])):
+        if not occupied.intersection(range(start,end)):
+            selected.append((start,key))
+            occupied.update(range(start,end))
+    metrics = list(dict.fromkeys(key for _,key in sorted(selected)))
+    if kinds == ["cash_flow"] and "cash flow from operations" in metrics and not re.search(r"cash flow statement|statement of cash flows",q):
+        kinds = []
+    return dict(statements=kinds, metrics=[] if kinds else quoted or metrics,
                 periods=dates, scope=scope, annual_only="annual report" in q)
 
 
@@ -105,7 +129,8 @@ def review_conflicts(records):
 
 
 def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=None,
-           pages=None, scope=None, db=DATABASE, annual_only=False, include_nonactual=False):
+           pages=None, scope=None, db=DATABASE, annual_only=False, include_nonactual=False,
+           documents=None):
     """Preserve all candidates and source references, including restatements."""
     wanted = {metric_name(m) for m in as_list(metrics)}
     kinds = {normalize(s).replace(" ", "_") for s in as_list(statements)}
@@ -114,7 +139,11 @@ def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=
     rows = []
     checked = set()
     coverage = {}
-    for page in read_pages(company, files=files, pages=pages, db=db):
+    for page in (read_pages(company, files=files, pages=pages, db=db) if documents is None else documents):
+        if documents is not None and ((as_list(company) and page["company"] not in as_list(company))
+                                      or (as_list(files) and page["source"] not in as_list(files))
+                                      or (as_list(pages) and page["page"] not in as_list(pages))):
+            continue
         if annual_only and "annual" not in page["source"].lower():
             continue
         # Track coverage of the entire selected source, not just matching rows.
@@ -122,7 +151,7 @@ def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=
         counts = coverage.setdefault(key, dict(pages=0, complete=0, failed=0, pending=0))
         counts["pages"] += 1
         status = page.get("semantic_status")
-        counts[status if status in {"complete", "failed"} else "pending"] += 1
+        counts["complete" if status == "native" else status if status in {"complete", "failed"} else "pending"] += 1
         for cell in review_conflicts(json.loads(page["facts"])):
             cell.setdefault("unit_source", "legacy")
             cell.setdefault("kind", "actual")

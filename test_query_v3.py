@@ -1,0 +1,167 @@
+# Copyright (c) 2026 Vasanth Pragash
+"""Regression tests for natural-language routing and independent retrieval coverage."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch, Mock
+from decimal import Decimal
+
+import pandas as pd
+from rag_v3 import answer_question, inspect_retrieval, plan_question, ingest, embed
+from rag_v3.comparison import compare
+from rag_v3.query_plan import query_periods, period_sort
+from rag_v3.store import DATABASE, ROOT
+from rag_v3.reader import reference
+
+
+class QueryRegression(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.folder = Path(work.name)
+        self.db = self.folder / "test.sqlite"
+        inputs = {"ALPHA": ("Alpha Bank", "4,3", "0.8,1.2"),
+                  "BETA": ("Beta Bank", "3,5", "1.5,0.9"),
+                  "GAMMA": ("Gamma Pharma", "9,9", "1,1")}
+        for company, (name,nim,npa) in inputs.items():
+            folder = self.folder/company
+            folder.mkdir()
+            (folder/f"{name} Investor Presentation Q2 FY26.csv").write_text(
+                f"Metric,Q1 FY26,Q2 FY26\nNIM (%),{nim}\nGross NPA (%),{npa}\nROE (%),12,13\nROA (%),1,2")
+            (folder/f"{name} Earnings Call Q2 FY26.txt").write_text(
+                f"{name} management explained growth in digital deposits and operating costs.")
+            ingest(company,folder=folder,db=self.db)
+
+    def test_full_name_and_file_selection(self):
+        plan = plan_question("What is the NIM for Alpha Bank in Q1 FY26?",db=self.db)
+        self.assertEqual(plan.companies,["ALPHA"])
+        self.assertEqual(plan.periods,["Q1 FY2026"])
+        result = answer_question(plan.question,mode="data",db=self.db,show_retrieval=False)
+        self.assertEqual(result.base.iloc[0],Decimal(".04"))
+        self.assertIn("Alpha Bank Investor Presentation",result.source.iloc[0])
+
+    def test_ranges_and_quarter_precision(self):
+        self.assertEqual(query_periods("Q1-Q4 2020"),[f"Q{i} FY2020" for i in range(1,5)])
+        self.assertEqual(len(query_periods("quarterly NIM across FY24-FY25")),8)
+        self.assertEqual(query_periods("FY24 and FY26"),["FY2024","FY2026"])
+        self.assertEqual(query_periods("Q1 FY24 to Q2 FY25"),["Q1 FY2024","Q2 FY2024","Q3 FY2024","Q4 FY2024","Q1 FY2025","Q2 FY2025"])
+        self.assertEqual(period_sort("Q1 FY2026"),period_sort("2025-06-30"))
+
+    def test_cross_company_per_period_rank_and_sources(self):
+        q="Compare NIM, ROE, ROA and Gross NPA across all banks Q1-Q2 FY26 and rank them"
+        frame=answer_question(q,db=self.db,mode="data",show_retrieval=False)
+        self.assertEqual(set(frame.company),{"ALPHA","BETA"})
+        self.assertEqual(len(frame),16)
+        self.assertEqual(frame.base.notna().sum(),16)
+        ranks=frame.set_index(["company","metric","period"])["rank"]
+        self.assertEqual(ranks["ALPHA","NIM","Q1 FY2026"],1)
+        self.assertEqual(ranks["BETA","NIM","Q2 FY2026"],1)
+        self.assertEqual(ranks["ALPHA","GNPA","Q1 FY2026"],1)
+        self.assertTrue(all(frame.source.str.contains("Investor Presentation")))
+        text=answer_question(q,db=self.db,llm=False,show_retrieval=False)
+        self.assertIn("Reported metric comparison",text)
+        self.assertIn("provisional rank",text)
+
+    def test_missing_combinations_and_latest_common(self):
+        q="Compare NIM for Alpha Bank and Beta Bank Q1-Q3 FY26"
+        frame=answer_question(q,db=self.db,mode="data",show_retrieval=False)
+        self.assertEqual(len(frame),6)
+        self.assertEqual(frame[frame.period=="Q3 FY2026"].base.notna().sum(),0)
+        self.assertTrue(frame[frame.period=="Q3 FY2026"]["rank"].isna().all())
+        latest=answer_question("Compare latest NIM across all banks",db=self.db,mode="data",show_retrieval=False)
+        self.assertEqual(set(latest.period),{"Q2 FY2026"})
+        last=answer_question("Compare NIM over the last 3 quarters across all banks",db=self.db,mode="data",show_retrieval=False)
+        self.assertEqual(set(last.period),{"Q4 FY2025","Q1 FY2026","Q2 FY2026"})
+
+    def test_distinct_retrieval_shots_and_document_type(self):
+        result=inspect_retrieval("Compare NIM and ROE for Alpha Bank and Beta Bank Q1-Q2 FY26",db=self.db,
+                                 llm=False,mode="search",top_files=1,top_k=1,progress=lambda *_:None)
+        self.assertEqual(len(result["selections"]),8)
+        for item in result["selections"]:
+            self.assertEqual(len(item["pages"]),1)
+            self.assertEqual(item["pages"][0]["company"],item["task"].company)
+        result=inspect_retrieval("Summarize the latest earnings call for Beta Bank",db=self.db,mode="search",llm=False,progress=lambda *_:None)
+        self.assertTrue(all("Earnings Call" in p["source"] for item in result["selections"] for p in item["pages"]))
+
+    @patch("rag_v3.search.client")
+    @patch("rag_v3.retrieval.client")
+    def test_auto_search_uses_available_vectors_without_dropping_unembedded_pages(self,retrieval,search):
+        api=search.return_value
+        retrieval.return_value=api
+        api.list.return_value={"models":[{"model":"nomic-embed-text","digest":"test"}]}
+        api.show.return_value={"modelinfo":{"test.context_length":32768}}
+        api.embed.side_effect=lambda **kw:{"embeddings":[[1.,0.] for _ in kw["input"]]}
+        embed("ALPHA",files="Alpha Bank Investor Presentation Q2 FY26.csv",db=self.db)
+        result=inspect_retrieval("Explain digital deposits for Alpha Bank",db=self.db,llm=False,
+                                 mode="auto",top_files=2,top_k=2,progress=lambda *_:None)
+        self.assertIn("partial hybrid",result["retrieval_mode"])
+        sources={p["source"] for shot in result["selections"] for p in shot["pages"]}
+        self.assertIn("Alpha Bank Earnings Call Q2 FY26.txt",sources)
+        self.assertIn("Alpha Bank Investor Presentation Q2 FY26.csv",sources)
+        with self.assertRaises(LookupError):
+            inspect_retrieval("Explain digital deposits for Alpha Bank",db=self.db,llm=False,
+                              mode="hybrid",top_files=2,progress=lambda *_:None)
+
+    def test_unverified_values_not_ranked(self):
+        plan=plan_question("Compare Gross NPA across all banks Q1 FY26",db=self.db)
+        base=dict(label="Gross NPA (%)",period="Q1 FY2026",heading="Q1 FY26",unit="%",scope="standalone",
+                  page=1,location="p. 1",source="report.pdf",kind="actual",reported=Decimal(1),raw="1",status="parsed")
+        rows=[dict(base,company="ALPHA",base=Decimal(".01")),dict(base,company="BETA",base=None,status="vision review")]
+        result=compare(plan,pd.DataFrame(rows),{"ALPHA":3,"BETA":3})
+        self.assertTrue(result["rank"].isna().all())
+        self.assertIn("review only",result.loc[result.company=="BETA","status"].iloc[0])
+        # Reported balances must not substitute for an asset-quality percentage.
+        rows[1].update(base=Decimal("100"),unit="INR crore",status="parsed")
+        result=compare(plan,pd.DataFrame(rows),{"ALPHA":3,"BETA":3})
+        self.assertTrue(pd.isna(result.loc[result.company=="BETA","value"].iloc[0]))
+
+    def test_llm_decomposition_is_additive_and_bad_plan_falls_back(self):
+        api=Mock()
+        api.chat.return_value={"message":{"content":'{"companies":["GAMMA"],"metrics":["revenue"],"sub_questions":["deposit growth","funding cost"]}'}}
+        plan=plan_question("Explain NIM for Alpha Bank Q1 FY26",db=self.db,llm=True,api=api)
+        self.assertEqual(plan.companies,["ALPHA"])
+        self.assertEqual(plan.metrics,["nim"])
+        self.assertEqual(plan.sub_questions,["deposit growth","funding cost"])
+        api.chat.return_value={"message":{"content":"invalid json"}}
+        plan=plan_question("Explain NIM for Alpha Bank Q1 FY26",db=self.db,llm=True,api=api)
+        self.assertIn("deterministic planning",plan.notes[0])
+
+    @patch("rag_v3.query.read_evidence")
+    @patch("rag_v3.reader.client")
+    @patch("rag_v3.search.client")
+    def test_multi_company_research_synthesizes_and_retains_subanswers(self,planner,client,reader):
+        # No live LLM or vector model is required for this routing regression.
+        reader.side_effect=lambda q,docs,**opts: "Reported evidence " + reference(docs[0])
+        planner.return_value.chat.return_value={"message":{"content":'{"companies":["ALPHA","BETA"],"sub_questions":["management commentary"]}'}}
+        client.return_value.chat.return_value={"message":{"content":"synthesis without valid citation"}}
+        result=answer_question("Explain the latest earnings call for Alpha Bank and Beta Bank",db=self.db,mode="search",
+                               llm=True,show_retrieval=False,model="qwen3:14b")
+        self.assertEqual(reader.call_count,2)
+        self.assertIn("### ALPHA",result)
+        self.assertIn("### BETA",result)
+        self.assertIn("Retrieved source pages",result)
+
+
+@unittest.skipUnless(DATABASE.exists() and (ROOT/'ICICIBANK_documents'/'ICICI Bank Investor Presentation Q1 FY26.pdf').exists(),"Local bank reports required")
+class RealBankComparison(unittest.TestCase):
+    def test_real_peer_matrix(self):
+        frame=answer_question("Compare NIM, ROE, ROA and Gross NPA across KVB, CUB and ICICI Bank Q1-Q2 FY26 and rank them",
+                              mode="data",llm=False,show_retrieval=False)
+        self.assertEqual(len(frame),24)
+        self.assertEqual(frame.base.notna().sum(),24)
+        target=frame[(frame.company=="ICICIBANK")&(frame.metric=="GNPA")&(frame.period=="Q1 FY2026")].iloc[0]
+        self.assertEqual(target.base,Decimal(".0167"))
+        self.assertIn("p. 17",target.source)
+
+    @unittest.skipUnless((ROOT/'AUROPHARMA_documents'/'Aurobindo Pharma Annual Report 2025-2026.pdf').exists(),"Local Aurobindo report required")
+    def test_latest_statement_spreads(self):
+        frame=answer_question("What is the latest balance sheet for Aurobindo Pharma?",mode="data",llm=False,show_retrieval=False)
+        self.assertEqual(set(frame.source),{"Aurobindo Pharma Annual Report 2025-2026.pdf"})
+        self.assertEqual(set(frame.location),{"p. 155","p. 201"})
+        self.assertIn("2026-03-31",set(frame.period))
+        self.assertEqual(set(frame.scope),{"standalone","consolidated"})
+
+
+if __name__ == "__main__":
+    unittest.main()
+

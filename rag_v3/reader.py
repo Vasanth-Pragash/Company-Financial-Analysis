@@ -7,7 +7,7 @@ from pathlib import Path
 
 import fitz
 
-from .search import client, indexed, search
+from .search import client, evidence_rows, indexed, search
 from .sources import rendered_pdf, render
 from .store import DATABASE, digest, pages as read_pages
 
@@ -30,10 +30,7 @@ def evidence(page):
     # The source text stays intact apart from collapsing whitespace. Add
     # aligned cells as a second view of tables with irregular PDF read order.
     body = re.sub(r"[ \t]+", " ", page["body"])
-    records = json.loads(page["facts"])
-    rows = [f"{r['label']} | {r['heading']} | {r['raw']} | {r['unit']} | "
-            f"{r.get('kind', 'actual')} | {r['status']}"
-            for r in records if r["reported"] is not None]
+    rows = evidence_rows(page)
     if rows:
         body += "\nExtracted candidates (check against source):\n" + "\n".join(rows)
     if page["markdown"]:
@@ -99,13 +96,20 @@ def ask(question, company="KVB", *, mode="auto", files=None, pages=None,
                       model=embed_model, backend=vector_backend)
     if not docs:
         raise LookupError("No matching text. Try full or vision mode with a specific file.")
+    return read_evidence(question, docs, mode=mode, model=model, context=context,
+                         overflow=overflow, progress=progress)
+
+
+def read_evidence(question, docs, *, mode="search", model=None, context=16384,
+                  overflow="batch", progress=print, task_suffix=""):
+    """Generate from already selected pages, without repeating retrieval."""
     for path, checksum in {(p["path"], p["digest"]) for p in docs}:
         if digest(Path(path)) != checksum:
             raise ValueError(f"Source changed. Re-ingest {Path(path).name}.")
     low = sum(bool(p["warning"]) for p in docs)
-    incomplete = sum(p["semantic_status"] != "complete" for p in docs)
+    incomplete = sum(p["semantic_status"] not in {"complete", "native"} for p in docs)
     if incomplete:
-        warnings.warn(f"{incomplete} selected pages have no completed model extraction. "
+        warnings.warn(f"{incomplete} selected pages are pending, partial, failed or flagged for review. "
                       "Their original text is still available.")
     vision = mode == "vision"
     if low and not vision:
@@ -123,7 +127,7 @@ def ask(question, company="KVB", *, mode="auto", files=None, pages=None,
         raise ValueError("Increase context or shorten the question.")
 
     def generate(text, task, image=None, limit=2048):
-        message = {"role": "user", "content": f"{task}\nQuestion: {question}\nSources:\n{text}"}
+        message = {"role": "user", "content": f"{task}\n{task_suffix}\nQuestion: {question}\nSources:\n{text}"}
         if image:
             message["images"] = [image]
         response = api.chat(model=model, messages=[{"role": "system", "content": SYSTEM}, message],
@@ -151,7 +155,7 @@ def ask(question, company="KVB", *, mode="auto", files=None, pages=None,
     notes = []
     for i, (text, page) in enumerate(jobs, 1):
         progress(f"Reading {i}/{len(jobs)}")
-        result = generate(text, task, page_image(page) if page else None, limit=768)
+        result = generate(text, task, page_image(page) if page else None, limit=1536)
         if result.strip(" .").upper() != "NONE":
             notes.append((text if page else "Source notes", result))
     if not notes:

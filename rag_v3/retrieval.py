@@ -1,0 +1,224 @@
+# Copyright (c) 2026 Vasanth Pragash
+"""Multi-shot, metadata-aware retrieval from the existing SQLite/Chroma stores."""
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from math import log
+
+import numpy as np
+
+from .comparison import actual_period
+from .lookup import ALIASES, metric_name
+from .layout import statement_title
+from .query_plan import file_type, query_periods, period_sort
+from .search import chunk_groups, search_text, tokens, client, vectors, model_revision
+from .vector_index import open_index
+
+
+@dataclass(frozen=True)
+class RetrievalTask:
+    company: str
+    question: str
+    metric: str = ""
+    period: str = ""
+
+
+def tasks_for(plan, missing=None):
+    """Every company/metric/period gets its own retrieval budget, not one global top-k."""
+    if missing is not None:
+        return [RetrievalTask(r.company, f"Find reported {r.metric} for {r.period}; verify exact metric, scope and period.",
+                              r.metric.lower(), r.period) for r in missing.itertuples()]
+    tasks = []
+    for company in plan.companies:
+        for metric in plan.metrics or [""]:
+            for p in plan.periods or [""]:
+                if metric:
+                    terms = " ".join((metric, *ALIASES.get(metric, ())))
+                    tasks.append(RetrievalTask(company, f"Reported {terms} {p} {plan.scope or ''}", metric, p))
+                elif plan.statements:
+                    for s in plan.statements:
+                        tasks.append(RetrievalTask(company, s.replace("_", " ") + " " + p, "", p))
+        if plan.narrative or not plan.metrics and not plan.statements:
+            tasks.extend(RetrievalTask(company, q) for q in plan.sub_questions)
+    return list(dict.fromkeys(tasks))
+
+
+class Retriever:
+    def __init__(self, docs, plan, *, db, mode="auto", top_files=10, top_k=8,
+                 embed_model="nomic-embed-text", vector_backend="chroma", progress=print,
+                 reranker=None):
+        if top_k < 1 or top_files < 1:
+            raise ValueError("top_k and top_files must be positive.")
+        self.docs, self.plan, self.db = docs, plan, db
+        self.mode, self.top_files, self.top_k = mode, top_files, top_k
+        self.embed_model, self.backend, self.progress = embed_model, vector_backend, progress
+        self.reranker = reranker
+        self.by_company = defaultdict(list)
+        self.counters, self.lengths, self.facts, self.file_periods, self.records = {}, {}, {}, {}, {}
+        self._index = self._api = None
+        self.vector_status = "keyword/direct evidence"
+        self.selections = []
+        import json
+        for page in docs:
+            self.by_company[page["company"]].append(page)
+            pid = page["page_id"]
+            counts = Counter(tokens(search_text(page)))
+            self.counters[pid], self.lengths[pid] = counts, sum(counts.values())
+            self.facts[pid] = json.loads(page["facts"])
+            key = (page["company"], page["source"])
+            self.file_periods.setdefault(key, query_periods(page["source"]))
+
+    def lexical(self, task, docs):
+        words = set(tokens(task.question)) - set("the a are is in for of and to what how from give me reported find verify exact metric scope period".split())
+        ids = [p["page_id"] for p in docs]
+        lengths = np.array([self.lengths[i] for i in ids])
+        avg = max(1, lengths.mean())
+        scores = np.zeros(len(docs))
+        for word in words:
+            freq = np.array([self.counters[i][word] for i in ids])
+            weight = log((len(ids)+1)/(np.count_nonzero(freq)+.5))
+            scores += weight*freq*2.2/(freq + 1.2*(.25+.75*lengths/avg))
+        return scores
+
+    def direct(self, task, page):
+        if not task.metric:
+            # Statement retrieval must prefer a real primary statement, not
+            # a mention of 'balance sheet' in management commentary.
+            statement = next((s for s in self.plan.statements if s.replace("_"," ") in task.question),None)
+            if not statement:
+                return 0
+            if any(f.get("statement")==statement for f in self.facts[page["page_id"]]):
+                return 50
+            return 25 if statement_title(page.get("heading",""))==statement else 0
+        best = 0
+        for fact in self.facts[page["page_id"]]:
+            if metric_name(fact["label"]) != task.metric:
+                continue
+            points = 8
+            if task.period and actual_period(fact, task.period, page["fiscal_end"]):
+                points += 30
+            if fact.get("status") == "parsed" and fact.get("base") is not None:
+                points += 8
+            best = max(best, points)
+        return best
+
+    def metadata(self, task, page):
+        periods = self.file_periods[(page["company"], page["source"])]
+        score = 0
+        if task.period:
+            if task.period in periods: score += 18
+            elif any(p[-4:] == task.period[-4:] for p in periods): score += 3
+        if self.plan.document_types and file_type(page["source"]) in self.plan.document_types:
+            score += 10
+        elif task.period.startswith("Q") and file_type(page["source"]) in {"presentation", "results"}:
+            score += 5
+        if self.plan.latest and periods:
+            score += max(period_sort(p) for p in periods)/1000
+        return score
+
+    def select(self, task):
+        docs = self.by_company[task.company]
+        if not docs:
+            self.selections.append(dict(task=task, files=[], pages=[], fallback=False))
+            return []
+        lexical = self.lexical(task, docs)
+        direct = np.array([self.direct(task, p) for p in docs])
+        metadata = np.array([self.metadata(task,p) for p in docs])
+        signal = lexical + direct
+        # Select files per atomic task. Strong candidates can come from other
+        # editions via comparative columns: filename period is a boost, not a filter.
+        file_scores = defaultdict(float)
+        for page, score in zip(docs, signal+metadata):
+            file_scores[page["source"]] = max(file_scores[page["source"]], float(score))
+        names = sorted(file_scores, key=lambda name: (-file_scores[name], name))[:self.top_files]
+        if self.plan.files:
+            names = list(file_scores)
+        if self.plan.latest:
+            # For a latest request, prefer the most recent actual indexed file
+            # of the requested type, even if an older report says 'latest' more often.
+            credible = {p["source"] for p,d in zip(docs,direct) if d>=25} if self.plan.statements else set()
+            dated = {name: max(map(period_sort,self.file_periods[(task.company,name)]),default=0)
+                     for name in file_scores if not credible or name in credible}
+            if max(dated.values(),default=0):
+                latest = max(dated.values())
+                names = [name for name in names if dated.get(name) == latest] or [name for name in dated if dated[name] == latest]
+        indexes = [i for i,p in enumerate(docs) if p["source"] in names]
+        pool = [docs[i] for i in indexes]
+        if self.mode in {"full", "vision"} or self.plan.page_numbers:
+            chosen = pool
+            fallback = False
+        else:
+            semantic = self.semantic(task, pool) if self.mode in {"auto","hybrid"} else {}
+            scores = np.array([signal[i]+metadata[i]*.25 for i in indexes])
+            # Rank fusion uses independent sources of evidence, not a comparison
+            # between cosine similarities and unscaled BM25 numbers.
+            fused = np.zeros(len(pool))
+            for vals in (scores, np.array([semantic.get(p["page_id"], -np.inf) for p in pool])):
+                order = np.argsort(-vals, kind="stable")
+                valid = order[np.isfinite(vals[order]) & (vals[order] > 0)]
+                fused[valid] += 1/(30+np.arange(len(valid)))
+            ranked = [pool[i] for i in np.argsort(-fused, kind="stable") if fused[i] > 0]
+            if self.reranker and ranked:
+                ranked = self.reranker(task.question, ranked[:max(self.top_k*4,self.top_k)])
+            chosen = ranked[:self.top_k]
+            # Weak text/semantic matches must not return unrelated pages merely
+            # because their filename contains a year. Full-file fallback reads
+            # the highest ranked files via stored page artifacts, not fresh ingestion.
+            fallback = not chosen or (not any(signal[i] > 0 for i in indexes) and not semantic)
+            if fallback:
+                best = names[:1]
+                chosen = [p for p in pool if p["source"] in best]
+        self.selections.append(dict(task=task, files=[(n,round(file_scores[n],2)) for n in names],
+                                    pages=chosen, fallback=fallback))
+        return chosen
+
+    def __enter__(self):
+        if self.mode not in {"auto","hybrid"}:
+            return self
+        try:
+            self._api = client()
+            revision = model_revision(self._api, self.embed_model)
+            self._manager = open_index(self.db,self.embed_model,self.backend,model_digest=revision)
+            self._index = self._manager.__enter__()
+        except Exception as error:
+            if self.mode == "hybrid": raise
+            self.progress(f"Vector retrieval unavailable ({type(error).__name__}); using keyword/direct evidence.")
+        return self
+
+    def __exit__(self, *args):
+        if self._index is not None:
+            self._manager.__exit__(*args)
+
+    def semantic(self, task, pool):
+        if self._index is None or not pool:
+            return {}
+        try:
+            missing = [dict(p,facts=p.get("query_original_facts",p["facts"]))
+                       for p in pool if p["page_id"] not in self.records]
+            for group in chunk_groups(missing):
+                self.records[group[0].page_id] = group
+            records = [r for p in pool for r in self.records.get(p["page_id"], [])]
+            present = self._index.present(records)
+            if len(present) != len(records) and self.mode == "hybrid":
+                raise LookupError("Missing or stale vectors in selected files; run embed() or use auto.")
+            valid = [r for r in records if r.id in present]
+            if not valid:
+                self.vector_status = "keyword/direct; no current vectors for selected files"
+                return {}
+            query = vectors(["search_query: " + task.question], self.embed_model, self._api)[0]
+            self.vector_status = "hybrid" if len(valid)==len(records) else "partial hybrid (remaining pages keyword/direct)"
+            return self._index.scores(valid,query,self.top_k)
+        except Exception as error:
+            if self.mode == "hybrid": raise
+            self.vector_status = f"keyword/direct; vector search failed ({type(error).__name__})"
+            return {}
+
+
+def local_reranker(model_name):
+    """Optional V2-style cross-encoder, local weights only; no surprise downloads."""
+    from sentence_transformers import CrossEncoder
+    model = CrossEncoder(model_name, local_files_only=True)
+    def rank(question, pages):
+        values = model.predict([(question, search_text(p)) for p in pages])
+        return [pages[i] for i in np.argsort(-np.asarray(values), kind="stable")]
+    return rank

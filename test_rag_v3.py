@@ -291,7 +291,7 @@ class ReportTests(unittest.TestCase):
             db = folder / "new.sqlite"
             test_units(folder, db)
             test_query(folder, db)
-            self.assertIn("qwen3-vl", test_vision(folder, db))
+            self.assertIn("gemma4", test_vision(folder, db))
 
     def test_statements(self):
         data = lookup(files=REPORT, statements=list(STATEMENTS))

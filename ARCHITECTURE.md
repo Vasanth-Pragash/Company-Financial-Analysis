@@ -1,0 +1,230 @@
+# V3 architecture
+
+This document describes the implementation in this repository, not an aspirational redesign. Start with [README.md](README.md) for installation, document ingestion, example questions and publishing guidance.
+
+## Design principles
+
+- Keep the original financial reports as the final source of truth. Preserve file, page and row provenance and the reported measurement basis.
+- Extract dependable structured evidence before using a language model; route unresolved visual material selectively rather than requiring inference on every page.
+- Separate the evidence database from its rebuildable search indexes. A change in embedding model must not destroy the underlying extraction.
+- Resolve the research scope from a natural-language question. Decompose cross-company, multi-period questions so one company or year cannot monopolize the retrieval budget.
+- Rank and calculate with comparable structured values, not generated numbers. Expose missing, conflicting and review-only evidence.
+- Operate locally by default, with explicit controls for GPU use and offline operation.
+
+## System overview
+
+```mermaid
+flowchart TD
+    subgraph Ingestion
+        A[Company document folders] --> B[File discovery and fingerprint]
+        B --> C[Native parsing and layout]
+        C --> D{Selective page routing}
+        D -->|Readable text, tables, chart labels| E[Native evidence]
+        D -->|Scanned or unresolved regions| F[Static OCR and local visual model]
+        F -->|Failure or incomplete response| G[Static page recovery and audit]
+        E --> H[(SQLite financial evidence)]
+        F --> H
+        G --> H
+        H --> I[Revisioned overlapping text chunks]
+        I --> J[Ollama embeddings]
+        J --> K[(ChromaDB)]
+        J -. optional .-> L[(SQLite exact vectors)]
+    end
+    subgraph Query
+        Q[Natural-language question] --> M[Catalog and question planner]
+        H --> M
+        M --> N[Structured lookup and comparison]
+        M --> P[Focused retrieval tasks]
+        H --> N
+        H --> P
+        K --> P
+        L -. optional .-> P
+        P --> R[File and page ranking]
+        R --> S[Context batches and cited subanswers]
+        N --> T[Tables, ranks, Excel and evidence]
+        S --> U[Research answer and page citations]
+    end
+```
+
+The main user entry points are [injest_v3.ipynb](injest_v3.ipynb) (intentional historical spelling) and [query_v3.ipynb](query_v3.ipynb). They call the Python package rather than reimplementing its logic. The notebooks are orchestration and configuration interfaces; the package is also callable from other Python applications.
+
+## Source and storage layers
+
+### Original documents
+
+One company is identified by each root folder named `<company>_documents/`. Relative filenames support nested folders. Document discovery supports PDF, PPTX, XLSX, XLS, CSV, DOCX, TXT and Markdown. Older PPT files require an available LibreOffice conversion. Page numbers denote physical PDF pages, native PowerPoint slides, or sheet/document locations, not necessarily the printed page numbers. Ingestion associates each company with a configurable fiscal year-end (March by default).
+
+### Evidence schema
+
+The default evidence database is `index_v3/financial_v3.sqlite`. Its principal tables are:
+
+| Table | Responsibility |
+| --- | --- |
+| `files` | Catalog, company and relative source identity, original path, content digest, parser revision and fiscal year-end |
+| `pages` | Stable page/section identity, location, native body text, extracted fact records and parsing warnings |
+| `artifacts` | Supporting native/legacy artifacts, metadata and compressed per-page layout information |
+| `semantic_pages` | Semantic status, extracted observations, verbatim model responses and errors, configuration and call/timing diagnostics |
+| `selective_pages` | Current selective routing, quality/audit metadata and processing state |
+| `vectors`, `vector_revisions` | Optional SQLite exact-search cache and chunk/revision tracking; not the default vector search backend |
+
+Financial facts retain reported labels, values, raw representations, units/scaling, fiscal period, location, evidence origin and review metadata when available. They are not a normalized global security master or audited time-series warehouse. Tables/observations can remain as page-level evidence when the financial context cannot be resolved safely.
+
+**Freshness:** file identity is scoped by company and relative source. Content digest, parser revision, source path and fiscal year-end participate in cache validity. A changed file is replaced transactionally, cascading its dependent pages. Missing sources are pruned on a successful full company-folder scan, not merely because they were absent from an explicit file selection. Numeric lookup, embedding and original-source reading check source freshness. Re-ingest changed documents; stale extracted quantities should not silently become current financial evidence.
+
+### Vector index
+
+`index_v3/financial_v3.chroma/` is the default persistent local ChromaDB index, using HNSW cosine search and explicit embeddings from Ollama (no Chroma cloud or default embedding function). Each model tag is associated with its own collection identity. Anonymous Chroma telemetry is disabled in the client settings. SQLite exact vector search remains an optional backend.
+
+- `search.py` constructs prefixed page-text chunks of up to approximately 1,400 characters with 180-character overlap, attempting natural line/word boundaries. These are **characters, not model tokens**. A short source/location prefix establishes provenance. Long recovered content continues into further chunks instead of being cut off at a fixed page limit.
+- Embeddings are requested in batches (48 chunks), with Ollama truncation disabled, and checked for valid normalized finite vectors. A failed batch must not be interpreted as a successful complete embedding run.
+- The chunk ID incorporates source/page revision, enrichment state, metadata and exact chunk text. Only missing or changed chunks need new embeddings.
+- Retrieval uses expected current eligible chunk IDs. Old Chroma revisions may remain on disk until a deliberate rebuild; they should not appear as current evidence. A known model-digest mismatch requires the derived index to be rebuilt or a different model tag to be selected.
+- `inspect_embedding_chunks()` exposes exact stored Chroma inputs, or reconstructed expected chunks and their pending/current status. It is possible to inspect what was embedded without inspecting an opaque vector.
+
+SQLite holds evidence; Chroma holds a derived index, not a second ingestion authority. Both can occupy more space than compressed source PDFs because extraction expands text, stores layout/audits and builds overlapping vector chunks. Back up original documents and SQLite. Archive the derived vector directory before incompatible model upgrades; regenerate from current evidence. The optional SQLite backend stores vectors in the evidence database and is appropriate for smaller exact-search experiments, not a replacement for scalable ANN search.
+
+## Ingestion workflow
+
+### 1. Discover and parse
+
+`pipeline.run_ingest_batch()` discovers selected companies/files and coordinates the stages. `documents.py`, `layout.py`, `periods.py`, `amounts.py` and `narrative.py` handle native text, tables, locations, numeric cells, currencies/units and fiscal periods. `store.py` writes per-file extraction checkpoints and artifacts. Hash and parser/fiscal configuration checks permit unchanged files to be reused.
+
+### 2. Route pages and recover evidence
+
+`strategy="selective"` is the current notebook default. `regions.py`, `native_charts.py` and `static_recovery.py` use cached geometry, chart labels, static table reconstruction and offline OCR. This avoids repeatedly rasterizing native text pages or invoking the GPU for simple decorative elements.
+
+```mermaid
+flowchart TD
+    A[Native page and layout] --> B{Readable evidence?}
+    B -->|Yes| C[Retain native facts and ordinary text]
+    B -->|Scanned or complex| D[Static layout, chart label and OCR recovery]
+    D --> E{Unresolved relevant visuals?}
+    E -->|No| F[Persist evidence and quality status]
+    E -->|Yes, vision enabled| G[Split dense visual regions into crops]
+    E -->|Vision disabled| H[Retain static evidence with review flags]
+    G --> I[One local visual-model attempt]
+    I -->|Usable| J[Validate associations and store observations]
+    I -->|Incomplete or failed| K[One retry with adjusted crop or output budget]
+    K -->|Usable| J
+    K -->|Unsuccessful| L[Stop visual calls for this page and statically recover it]
+    C --> F
+    J --> F
+    L --> F
+    H --> F
+```
+
+- Simple charts may yield defensible native evidence when their printed values and label/legend associations are explicit. Ambiguous chart geometry alone is not treated as an exact reported number.
+- Scanned pages use available CPU OCR (Tesseract or the Windows OCR helper) where applicable. Nothing is automatically downloaded for OCR.
+- Unresolved regions are sent to the first available configured visual model. Dense crops are split at real content boundaries where possible, preserving relevant headers/legends.
+- The visual model is asked for concise literal transcription and delimited observations. Large or dense regions receive a larger output allowance rather than requiring an indefinitely long page response. Usable partial lines, unfinished raw responses and diagnostics remain available for review.
+- A chunk gets a first attempt and at most one retry. After two unsuccessful calls, the rest of that page uses static recovery, not repeated model calls. A confirmed service outage similarly routes remaining work to static recovery. A model inventory failure can stop the model-enabled run before processing begins.
+- Contradicted associations or unsupported visual numeric claims are not promoted to dependable structured facts. Numeric overlap is diagnostic, not independent validation.
+- There are **no** fixed maximum visual pages/file, visual-region quotas, corpus-wide visual-call budgets or corpus execution deadlines in selective mode. Context/output/render dimensions and individual HTTP request timeout remain legitimate operational limits.
+- Per-file checkpoints and periodic commits preserve completed work during interrupted runs. Page states include native, complete, review, partial and failed. None means that a human verified the page. Valid cached results, including flagged results, are reused; explicitly request `refresh_enrichment=True` to revisit selected pages.
+
+The notebook uses one visual-model phase over the selected corpus, followed by a separate embedding phase; the model is released at the end of the visual phase where supported. This reduces repeated model loading/unloading on a single GPU. It does not guarantee any specific throughput. The optional `strategy="exhaustive"` retains the older semantic/vision enrichment route using `enrich.py`, `semantic.py`, `vision.py` and optional `unit_review.py`.
+
+### 3. Build or update embeddings
+
+The notebook calls `run_ingest_batch(..., embed_model=None)` first, then `embed(..., model="nomic-embed-text", backend="chroma")`. The API can also build embeddings after ingestion in one call. Embedding inputs are current page evidence (native text, relevant stored recovered observations and appropriate fact context), not raw page screenshots. This indexes large recovered passages through chunks. It cannot guarantee recovery of content the OCR/model failed to read.
+
+### 4. Review and maintain
+
+Use `inspect_enrichment()` for routing, raw responses, review flags and source details; use `inspect_embedding_chunks()` to inspect vector input coverage. `force=True` invalidates selected native extraction; `refresh_enrichment=True` deliberately rereads selected enrichment under the current configuration. Explicit file/page ingestion can target individual problematic pages without rebuilding unrelated files. Re-embed after changes. Native-only operation is available with model vision and embeddings disabled.
+
+## Query workflow
+
+### 1. Plan from the question
+
+`query_plan.py` builds an indexed catalog from the file table. It combines deterministic knowledge of metric aliases, company/ticker/name aliases, filenames, fiscal years/quarters/ranges, scope, document types, statement requests, explicit page filters and recent/relative periods. The language-model JSON planner is optional and additive where narrative or less-standard requests need help. Malformed or unavailable planning falls back to deterministic behavior.
+
+Neither a company argument nor a filename is mandatory in `answer_question()`. The catalog determines the available universe; banking-specific metrics can select indexed banks using company/document hints. Unclear scope is surfaced instead of treating invented companies as available. Explicit arguments are overrides for precision and troubleshooting.
+
+### 2. Prefer structured numerical answers
+
+`query.py` coordinates the modes: `auto`, `data`, `search`, `hybrid`, `full`, `vision`. In auto/data mode, `lookup.py` first resolves native facts with source provenance. `statement_query.py` handles statement selection and carefully bounded recovery of multi-page layouts. `comparison.py` assembles multi-company/metric/period tables.
+
+- Actual/historical evidence is the default; forecasts must not be mistaken for reported figures.
+- Financial amounts are normalized with decimal arithmetic and explicit unit multipliers. Model/OCR-only, ambiguous and contradictory values are kept visible as candidates, not silently normalized into trusted data.
+- Peer matrices include requested company/period/metric combinations, including missing rows. Ratios and amounts, annual and quarterly flow periods, and differing currencies/scopes are not treated as interchangeable.
+- For `latest` comparisons, prefer a latest common period where supported; relative ranges select contiguous periods. Coverage gaps remain explicit.
+- Each metric and period is ranked independently with `Decimal`; higher NIM, ROE and ROA generally rank better, while lower gross/net NPA and relevant cost measures rank better. Ties receive competition ranks, not arbitrarily different positions. Unconfirmed scope or incomplete groups may lead to provisional rankings; incompatible, missing or conflicting values do not receive valid ranks. No arbitrary combined rank is inferred.
+- Special deterministic recovery can revisit unchanged original source pages for unambiguous dated NPA ratios and multi-page financial statements. Source hashes are checked; this does not modify stored extraction or invalidate existing vector revisions. It is not routine query-time model ingestion.
+
+Pure structured requests can run without Ollama, provided the evidence has been ingested. `mode="data"` bypasses model planning, query embedding and generation.
+
+### 3. Retrieve evidence independently for each task
+
+When a question needs explanation, research or missing evidence, `retrieval.py` breaks it into focused company/metric/period or statement tasks. This is the V3 multi-shot query process, with different retrieval scopes rather than repeatedly asking one broad question.
+
+For each task the engine selects a candidate pool using the company, relevant document metadata, periods, requested source filters and direct fact evidence. It ranks the pages using BM25 keyword relevance, direct financial evidence, document/date score and, when available, vector similarity. Rank fusion combines signals rather than adding incomparable raw BM25 and cosine scores. File ranking uses its strongest page signal. Explicit source/page overrides are respected. `top_files` and `top_k` apply to **each retrieval task**, not one global quota across the peers. Structured comparison is not capped by these page/file budgets.
+
+Current partial vector coverage can improve auto-mode matches while lexical retrieval still considers eligible pages. Explicit hybrid mode requires current matching vectors in the selected pool; auto mode falls back to keyword/direct evidence if vector retrieval is unavailable. Optional cross-encoder reranking uses a separately installed, locally cached sentence-transformers model; it is not required and is not downloaded automatically. When evidence is weak, focused full stored-document reading provides a fallback.
+
+`mode="search"` disables query embeddings. `mode="full"` reads the selected indexed document pages. `mode="vision"` explicitly renders original selected PDF/PowerPoint pages in memory for a suitable visual model. Ordinary retrieval uses persisted evidence. It does not regenerate visual embeddings or rerun extraction corpus-wide for every query.
+
+### 4. Read, answer and cite
+
+`reader.py` fits evidence into the query context through bounded batches. Default notebook query context is 16,384 tokens; direct/map/combine responses have separate output budgets. `overflow="batch"` retains a multi-batch reading route; the alternate overflow policy raises on excessive context rather than silently clipping it. Research groups targeted subquestions, obtains cited subanswers and optionally synthesizes when there is sufficient context. Detailed subanswers remain available instead of relying only on a short final synthesis.
+
+Model outputs must use available evidence labels such as `[KVB | Annual report FY25.pdf | p. 42]` (illustrative filename/location). Missing or unknown citations trigger retry/withholding rather than accepting an untraceable generated answer. Source filenames and exact indexed locations are made available with the results. Citation validation checks which source labels exist, **not** whether every claim is entailed by them. Models can miss or misinterpret content, even with a valid citation.
+
+`inspect_retrieval()` exposes the plan, independent tasks, selected documents, page scores and vector/fallback status. With `llm=False, mode="search"` the retrieval audit can run without model calls. `ask()` remains as a compatibility wrapper for older explicit-company/file search and document reading APIs.
+
+## Financial checks and outputs
+
+| Control | Implemented behavior | Boundary |
+| --- | --- | --- |
+| Unit and period parsing | Preserve reported text and normalize only identified units, scales and periods | Missing/ambiguous context is not invented |
+| Duplicate/conflict handling | Retain candidate sources and flag incompatible/conflicting values | An analyst may need to reconcile restatements or scope |
+| Accounting identities | `checks.py` checks applicable unambiguous balance-sheet totals, cash-flow reconciliation and compatible net-profit relationships | Not every document exposes all compatible components; a passing identity is not a guarantee |
+| Source freshness and citations | File digest, page location, original text and review status | Physical PDF numbering may differ from printed numbering |
+| Model isolation | Preserve raw responses separately and review uncertain facts; answers are not written back as verified evidence | Models and OCR may still make errors |
+| Excel output | `excel.py` writes a new workbook with structured financial sheets, Inputs, Sources, Coverage and applicable Checks | Does not invent missing rows; untrusted text is written literally, high-precision values may be text |
+| DCF template bridge | `template.py` inspects existing workbooks, reads ranges and stages evidence in a new copy with RAG_Selected_Files and RAG_Evidence | No automatic approved input mapping or validated DCF calculation engine; complex workbook features should be checked after copying |
+
+## Active source modules
+
+All Python modules listed below are shipped as part of V3, including optional paths. They should be included with the notebooks when publishing updates.
+
+| Module | Role |
+| --- | --- |
+| `rag_v3/__init__.py` | Public package interface and exports |
+| `rag_v3/pipeline.py`, `store.py`, `sources.py` | Orchestration, persistence and source selection/fingerprint helpers |
+| `rag_v3/documents.py`, `layout.py`, `amounts.py`, `periods.py`, `narrative.py` | Parsing, layout/financial normalization and narrative evidence |
+| `rag_v3/selective.py`, `regions.py`, `native_charts.py`, `static_recovery.py`, `windows_ocr.ps1` | Default selective routing, native chart recovery, OCR, visual retry/fallback |
+| `rag_v3/enrich.py`, `semantic.py`, `vision.py`, `unit_review.py` | Shared/optional exhaustive enrichment, original page vision and unit review |
+| `rag_v3/search.py`, `vector_index.py` | Local client, chunk/embedding construction, Chroma persistence and SQLite exact search |
+| `rag_v3/query.py`, `query_plan.py`, `retrieval.py`, `reader.py` | Natural-language orchestration, planning, multi-shot retrieval and cited reading |
+| `rag_v3/lookup.py`, `comparison.py`, `statement_query.py`, `checks.py` | Structured financial lookup, peer ranks, statement recovery and consistency checks |
+| `rag_v3/excel.py`, `template.py` | Financial export and valuation workbook evidence bridge |
+
+The fictional offline example is `demo.py`; optional live model testing is `check_ollama_v3.py`. Regression modules are `test_rag_v3.py`, `test_semantic_v3.py`, `test_selective_v3.py` and `test_query_v3.py`. The notebook and package must run from the same checkout/environment; restarting the kernel after source upgrades prevents stale imported functions.
+
+## Operational choices
+
+| Requirement | Recommended configuration for the implemented application |
+| --- | --- |
+| Low GPU memory / local desktop | Single visual request at a time, one configured visual model, embeddings in a separate phase |
+| No Ollama | Disable model ingestion and embeddings; use `mode="data"` or `mode="search", llm=False` for querying |
+| Vector search | Default `chroma`; same model and backend at indexing and retrieval time |
+| Inspect accuracy | Review extraction and embedding inputs, inspect per-task retrieval, verify original page citations and run regression checks |
+| Investigate missing rows | Review period/scope/measurement, try relevant explicit source, targeted reread and re-embedding rather than forcing all files |
+| Model upgrades | Restart kernel, check installed model tags and rebuild derived embeddings when incompatible |
+| Recovery | Preserve original documents and SQLite; rerun interrupted ingestion; rebuild Chroma from SQLite rather than deleting extracted evidence |
+
+Local source material, model weights, generated evidence indexes and exported workbooks are not versioned project source. Avoid sharing output-bearing notebooks unintentionally. See the [README publishing checklist](README.md#github-publishing-checklist).
+
+## Deployment boundary and roadmap
+
+The current implementation is a single-machine, single-writer research application with local Ollama and persistent SQLite/Chroma directories. It has no application-level authentication, authorization, tenant isolation, network API, scheduler or multi-user service controls. It is suitable for local demonstrations and evidence verification, not a claim of audited production readiness. Do not expose the Ollama endpoint or database directories directly to the Internet.
+
+For future institutional or shared deployments:
+
+1. Keep the evidence schema and indexing interface; benchmark real corpus sizes and concurrent workloads before selecting a server vector back end and relational database. Do not assume a single desktop HNSW index or SQLite is suitable for every production workload.
+2. Implement an authenticated application service, background ingestion jobs, per-tenant access controls, secure file storage, encryption/backup, monitoring and audited data/model revisions. Use appropriate deployment and third-party model/library licensing.
+3. Extend document metadata with publication/as-of timestamps, fiscal-period alignment and earnings-event identity for pre-/post-earnings research. Preserve revisions and only use data available as of the research timestamp to prevent look-ahead. V3's existing fiscal periods are not a full point-in-time history model.
+4. Add validated, versioned mapping from selected financial facts to approved DCF assumptions, explicit currency/unit reconciliation and model calculation/review workflows.
+5. Validate extraction, retrieval coverage, ranking, latency and citation quality with representative documents and human-reviewed benchmarks. Synthetic regression tests and local-model diagnostics cannot establish that every real filing is read correctly.
+
+These are future extensions; they are deliberately not documented as functionality already implemented.

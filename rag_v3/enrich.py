@@ -217,6 +217,7 @@ def checkpoint(con, page, config, output=None, error="", failed_calls=0):
                     (page["page_id"], config, status, summary, json.dumps(facts, ensure_ascii=False),
                      raw, error, calls, seconds))
         con.execute("DELETE FROM vectors WHERE page_id=?", (page["page_id"],))
+        con.execute("DELETE FROM selective_pages WHERE page_id=?", (page["page_id"],))
     return len(facts)
 
 

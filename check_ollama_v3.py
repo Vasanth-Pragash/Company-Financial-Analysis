@@ -35,22 +35,26 @@ def test_units(folder, db):
 
 
 def test_vision(folder, db):
-    # Use only the original balance sheet page. No production index is changed.
-    with fitz.open() as one:
-        if REPORT.exists():
-            with fitz.open(REPORT) as report:
-                one.insert_pdf(report, from_page=198, to_page=198)
-        else:
-            # The self-contained kit also runs without the local report library.
-            page = one.new_page()
-            page.insert_text((50, 100), "Balance Sheet\nINR thousand\nCapital 161 02 49", fontsize=20)
+    # Image-only synthetic table with known digits. This tests the current
+    # selective visual route, not superseded legacy markdown artifacts.
+    with fitz.open() as original, fitz.open() as one:
+        page = original.new_page(width=500, height=300)
+        page.insert_text((30, 60), "Balance Sheet", fontsize=18)
+        page.insert_text((30, 110), "INR thousand", fontsize=14)
+        page.insert_text((30, 160), "Capital 161 02 49", fontsize=20)
+        image = page.get_pixmap(matrix=fitz.Matrix(2, 2)).tobytes("png")
+        result = one.new_page(width=500, height=300)
+        result.insert_image(result.rect, stream=image)
         one.save(folder / "balance.pdf")
     run_ingest("DEMO", folder=folder, files="balance.pdf", db=db, vision="all",
-               unit_model=None, embed_model=None, retries=0, strict=True, semantic=False)
+               unit_model=None, embed_model=None, strict=True, semantic=True)
     page = next(pages("DEMO", files="balance.pdf", db=db))
-    if not re.search(r"161[ ,]*02[ ,]*49", page["markdown"]):
+    audit = json.loads(page["selective_details"] or "{}")
+    model = next((r["selected_model"] for r in audit.get("regions", [])
+                  if r.get("resolved") and r.get("selected_model")), "")
+    if not model or not re.search(r"161[ ,]*02[ ,]*49", page["semantic_summary"] or ""):
         raise ValueError("Vision response needs review. Capital digits were not reproduced.")
-    return f"{page['vision_model']} transcribed the KVB capital digits"
+    return f"{model} transcribed the image-only capital digits"
 
 
 def test_query(folder, db):

@@ -7,12 +7,13 @@ from .vision import enrich_file
 from .enrich import read_file
 
 TEXT = "qwen3:14b"
-VISION = ("gemma4:12b", "qwen3-vl:8b")
+VISION = ("gemma4:12b",)
+LEGACY_VISION = ("qwen3-vl:8b", "gemma4:12b")
 EMBED = "nomic-embed-text"
 
 
-def run_ingest(company="KVB", *, folder=None, files=None, fiscal_end=3,
-               unit_model=None, vision="auto", vision_models=VISION,
+def _run_exhaustive(company="KVB", *, folder=None, files=None, fiscal_end=3,
+               unit_model=None, vision="auto", vision_models=LEGACY_VISION,
                embed_model=EMBED, force=False, retries=1, strict=False, db=DATABASE,
                semantic=True, text_models=("gemma4:12b", TEXT), workers=2, context=16384,
                reuse_completed=False, page_numbers=None, vector_backend="chroma"):
@@ -88,3 +89,122 @@ def run_ingest(company="KVB", *, folder=None, files=None, fiscal_end=3,
         summary["embedded_pages"] = embed(company, files=files, db=db, model=embed_model,
                                           backend=vector_backend)
     return summary
+
+
+def run_ingest_batch(companies, *, folder=None, files=None, fiscal_end=3,
+                     unit_model=None, vision="auto", vision_models=None,
+                     embed_model=EMBED, force=False, retries=1, strict=False, db=DATABASE,
+                     semantic=True, text_models=("gemma4:12b", TEXT), workers=1, context=8192,
+                     reuse_completed=False, page_numbers=None, vector_backend="chroma",
+                     strategy="selective", output_tokens=2048, retry_output_tokens=4096,
+                     max_side=1600, refresh_enrichment=False,
+                     ocr_tessdata=None, visual_request_timeout=180):
+    """Index a corpus, then process visual regions grouped by model, not file.
+
+    Selective is the V3 default. Exhaustive retains the historical all-page
+    reader for diagnostics. Fiscal year-end may be a month or company mapping.
+    No per-query lazy extraction or image vector database is used.
+    """
+    from .selective import enrich_batch
+    from .regions import tesseract_data
+    from .store import as_list
+
+    companies = list(dict.fromkeys(as_list(companies)))
+    if not companies:
+        raise ValueError("Select at least one company.")
+    if len(companies) > 1 and (folder is not None or files is not None or page_numbers is not None):
+        raise ValueError("File, folder and page filters require a single company.")
+    if strategy not in {"selective", "exhaustive"}:
+        raise ValueError("Choose selective or exhaustive ingestion.")
+    if vision_models is None:
+        vision_models = VISION if strategy == "selective" else LEGACY_VISION
+    if vision not in {"auto", "selective", "all", "off"}:
+        raise ValueError("Choose auto, all or off for vision.")
+    if vector_backend not in {"chroma", "sqlite"}:
+        raise ValueError("Choose chroma or sqlite vector backend.")
+    if not 1 <= workers <= 4:
+        raise ValueError("Choose between 1 and 4 model workers.")
+    if page_numbers is not None:
+        if not files:
+            raise ValueError("Select the exact file for page_numbers.")
+        page_numbers = as_list(page_numbers)
+
+    def year_end(company):
+        return fiscal_end.get(company, 3) if isinstance(fiscal_end, dict) else fiscal_end
+
+    if strategy == "exhaustive":
+        results = {}
+        for company in companies:
+            results[company] = _run_exhaustive(
+                company, folder=folder, files=files, fiscal_end=year_end(company),
+                unit_model=unit_model, vision=vision, vision_models=vision_models,
+                embed_model=None, force=force, retries=retries, strict=strict, db=db,
+                semantic=semantic, text_models=text_models, workers=workers, context=context,
+                reuse_completed=reuse_completed, page_numbers=page_numbers,
+                vector_backend=vector_backend)
+        if embed_model:
+            for company in companies:
+                results[company]["embedded_pages"] = embed(company, files=files, db=db,
+                                                           model=embed_model, backend=vector_backend)
+        return results[companies[0]] if len(companies) == 1 else results
+
+    if not 4096 <= context or not 256 <= output_tokens <= retry_output_tokens <= context // 2:
+        raise ValueError("Use context >= 4096, with 256 <= output_tokens <= retry_output_tokens <= half the context.")
+    if not 800 <= max_side <= 3000:
+        raise ValueError("Use 800-3000 pixels per crop.")
+    if visual_request_timeout <= 0:
+        raise ValueError("Visual request timeout must be positive.")
+    effective_vision = vision if semantic else "off"
+    api = None
+    models = []
+    model_revisions = {}
+    if effective_vision != "off" or unit_model or embed_model:
+        api = client(timeout=visual_request_timeout)
+        for model in (unit_model, embed_model):
+            if model:
+                local_model(api, model)
+        if effective_vision != "off":
+            inventory = {m["model"]: m.get("digest") or "" for m in api.list()["models"]}
+            available = set(inventory)
+            models = [model for model in dict.fromkeys(vision_models)
+                      if model in available or model + ":latest" in available][:1]
+            if not models:
+                raise ValueError(f"Install a local vision model from {vision_models}.")
+            for model in models:
+                local_model(api, model)
+                model_revisions[model] = inventory.get(model, inventory.get(model + ":latest", ""))
+    if workers != 1:
+        print("V3 selective uses one GPU request at a time; workers applies to exhaustive mode.")
+
+    # Stage 1 is CPU/native extraction for the entire selected corpus. Reuse
+    # unchanged source data, even though the selective enrichment is new.
+    selected, updated = [], 0
+    for company in companies:
+        print(f"{company} | Native source extraction", flush=True)
+        results = ingest(company, folder=folder, db=db, files=files, fiscal_end=year_end(company),
+                         force=force, unit_model=unit_model)
+        for source, message in results:
+            selected.append((company, source))
+            if message != "cached":
+                updated += 1
+                print(f"  {source} | {message}", flush=True)
+
+    summary = enrich_batch(selected, db, api, models, vision=effective_vision,
+                           context=context, output_tokens=output_tokens,
+                           retry_output_tokens=retry_output_tokens, max_side=max_side,
+                           refresh=refresh_enrichment,
+                           page_numbers=page_numbers, strict=strict, model_revisions=model_revisions,
+                           tessdata=tesseract_data(ocr_tessdata))
+    summary.update(files=len(selected), updated=updated, embedded_pages=0,
+                   vision_failures=summary["semantic_failures"], vision_pages=summary["visual_pages"])
+    # Embed only once, after all enrichment, avoiding duplicate SSD writes
+    # and embedding-model loads between files or companies.
+    if embed_model:
+        summary["embedded_pages"] = embed(companies, files=files, db=db,
+                                            model=embed_model, backend=vector_backend)
+    return summary
+
+
+def run_ingest(company="KVB", **options):
+    """Single-company V3 ingestion; see run_ingest_batch for settings."""
+    return run_ingest_batch(company, **options)
