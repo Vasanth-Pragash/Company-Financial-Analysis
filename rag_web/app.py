@@ -1,0 +1,264 @@
+"""HTTP application for the local-only Query V3 web workspace."""
+import argparse
+import asyncio
+import logging
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from aiohttp import web
+
+from rag_v3.query_plan import catalog
+from rag_v3.store import ROOT, DATABASE
+from .presentation import markdown_html, source_image
+from .storage import ChatStore
+from .worker import DEFAULT_SETTINGS, run_job
+
+STATIC = Path(__file__).with_name("static")
+LOG = logging.getLogger(__name__)
+LOOPBACK = {"localhost","127.0.0.1","::1"}
+DB = web.AppKey("db",Path)
+DATA_DIR = web.AppKey("data_dir",Path)
+DEFAULTS = web.AppKey("defaults",dict)
+STORE = web.AppKey("store",ChatStore)
+
+
+def public_message(message):
+    payload = message["payload"]
+    return {**{key:message[key] for key in ("id","seq","role","content","status","progress","created","standalone")},
+            "html":markdown_html(message["content"]) if message["role"]=="assistant" else "",
+            "charts":payload.get("charts",[]),"sources":[{key:source[key] for key in ("company","file","location","preview")} for source in payload.get("sources",[])],
+            "visual_request":payload.get("visual_request",False),"download":payload.get("download",False)}
+
+
+@web.middleware
+async def local_security(request, handler):
+    """Loopback only; reject browser cross-site requests and DNS rebinding."""
+    try:
+        host = urlsplit("//"+request.host).hostname
+        origin = request.headers.get("Origin")
+        origin_host = urlsplit(origin).netloc if origin else None
+    except ValueError:
+        raise web.HTTPForbidden()
+    if (host not in LOOPBACK or (origin and origin_host != request.host)
+            or request.headers.get("Sec-Fetch-Site") == "cross-site"):
+        raise web.HTTPForbidden(text="This is a private local application.")
+    if request.method not in {"GET","HEAD"} and request.headers.get("X-Query-Client")!="local":
+        raise web.HTTPForbidden(text="Missing local application header.")
+    try:
+        response = await handler(request)
+    except web.HTTPException as error:
+        if request.path.startswith("/api/"):
+            response = web.json_response({"error":error.text},status=error.status)
+        else:
+            raise
+    response.headers.update({
+        "Cache-Control":"no-store",
+        "X-Content-Type-Options":"nosniff",
+        "X-Frame-Options":"DENY",
+        "Referrer-Policy":"no-referrer",
+        "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    })
+    return response
+
+
+async def worker_loop(app):
+    while True:
+        try:
+            job = await asyncio.to_thread(app[STORE].claim)
+            if job:
+                await asyncio.to_thread(run_job,app[STORE],job,app[DB],app[DATA_DIR],app[DEFAULTS])
+            else:
+                await asyncio.sleep(.65)
+        except Exception:
+            LOG.exception("Background query queue encountered an error")
+            await asyncio.sleep(2)
+
+
+async def start_worker(app):
+    app[STORE].recover_interrupted()
+    task = asyncio.create_task(worker_loop(app))
+    yield
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def integer(value, default, low, high):
+    try:
+        return min(high,max(low,int(value)))
+    except (ValueError,TypeError):
+        return default
+
+
+async def read_json(request):
+    try:
+        data = await request.json()
+    except (ValueError,TypeError):
+        raise web.HTTPBadRequest(text="Expected a JSON object.")
+    if not isinstance(data,dict):
+        raise web.HTTPBadRequest(text="Expected a JSON object.")
+    return data
+
+
+def get_chat(request):
+    chat = request.app[STORE].get_chat(request.match_info["chat_id"])
+    if not chat:
+        raise web.HTTPNotFound(text="Conversation not found.")
+    return chat
+
+
+def get_message(request):
+    message = request.app[STORE].message(request.match_info["message_id"])
+    if not message:
+        raise web.HTTPNotFound(text="Message not found.")
+    return message
+
+
+async def index(request):
+    return web.FileResponse(STATIC/"index.html")
+
+
+async def info(request):
+    def index_info():
+        try:
+            entries = catalog(request.app[DB])
+            return {"companies":list(entries),"files":sum(len(e["files"]) for e in entries.values()),
+                    "available":True}
+        except (FileNotFoundError,LookupError):
+            return {"companies":[],"files":0,"available":False}
+    result = await asyncio.to_thread(index_info)
+    result["model"] = request.app[DEFAULTS]["model"]
+    result["vision_model"] = request.app[DEFAULTS].get("vision_model")
+    return web.json_response(result)
+
+
+async def chats(request):
+    offset = integer(request.query.get("offset"),0,0,2**31-1)
+    search = request.query.get("q","")[:200]
+    rows = request.app[STORE].list_chats(search,offset,51)
+    return web.json_response({"chats":rows[:50],"more":len(rows)>50})
+
+
+async def create_chat(request):
+    return web.json_response(request.app[STORE].create(),status=201)
+
+
+async def rename_chat(request):
+    chat = get_chat(request)
+    data = await read_json(request)
+    title = data.get("title")
+    if not isinstance(title,str) or not title.strip() or len(title)>100:
+        raise web.HTTPBadRequest(text="Enter a title of 1–100 characters.")
+    request.app[STORE].rename(chat["id"],title.strip())
+    return web.json_response(request.app[STORE].get_chat(chat["id"]))
+
+
+async def delete_chat(request):
+    chat = get_chat(request)
+    ids = request.app[STORE].delete(chat["id"]) or []
+    for message_id in ids:
+        try:
+            (request.app[DATA_DIR]/"exports"/(message_id+".xlsx")).unlink(missing_ok=True)
+        except OSError:
+            LOG.warning("Could not remove an export for deleted conversation %s",chat["id"])
+    return web.json_response({"deleted":True})
+
+
+async def messages(request):
+    chat = get_chat(request)
+    before = integer(request.query.get("before"),2**63-1,1,2**63-1)
+    rows = request.app[STORE].messages(chat["id"],before,61)
+    return web.json_response({"chat":chat,"messages":[public_message(row) for row in rows[-60:]],
+                              "more":len(rows)>60})
+
+
+async def add_message(request):
+    chat = get_chat(request)
+    data = await read_json(request)
+    question = data.get("question")
+    mode = data.get("mode","auto")
+    if not isinstance(question,str) or not question.strip() or len(question)>12000:
+        raise web.HTTPBadRequest(text="Enter a question of 1–12,000 characters.")
+    if mode not in {"auto","data","search","hybrid","full","vision"}:
+        raise web.HTTPBadRequest(text="Unknown query mode.")
+    if mode == "vision" and not request.app[DEFAULTS].get("vision_model"):
+        raise web.HTTPBadRequest(text="Configure a local vision model at startup before selecting vision mode.")
+    try:
+        message_id = request.app[STORE].enqueue(chat["id"],question.strip(),{"mode":mode})
+    except (ValueError,LookupError) as error:
+        raise web.HTTPConflict(text=str(error))
+    return web.json_response({"id":message_id},status=202)
+
+
+async def message(request):
+    return web.json_response(public_message(get_message(request)))
+
+
+async def preview(request):
+    entry = get_message(request)
+    sources = entry["payload"].get("sources",[])
+    number = integer(request.match_info["number"],-1,-1,2**31-1)
+    if not 0<=number<len(sources) or not sources[number]["preview"]:
+        raise web.HTTPNotFound(text="Preview unavailable.")
+    try:
+        image = await asyncio.to_thread(source_image,request.app[DB],sources[number])
+    except (ValueError,LookupError,FileNotFoundError) as error:
+        raise web.HTTPNotFound(text=str(error))
+    except Exception:
+        LOG.exception("Source preview failed")
+        raise web.HTTPServiceUnavailable(text="The report preview could not be rendered.")
+    return web.Response(body=image,content_type="image/png")
+
+
+async def download(request):
+    entry = get_message(request)
+    path = request.app[DATA_DIR]/"exports"/(entry["id"]+".xlsx")
+    if not entry["payload"].get("download") or not path.is_file():
+        raise web.HTTPNotFound(text="Workbook unavailable.")
+    return web.FileResponse(path,headers={"Content-Disposition":'attachment; filename="Financials.xlsx"'})
+
+
+def make_app(*, db=DATABASE, data_dir=ROOT/"web_data", defaults=None, worker=True):
+    app = web.Application(middlewares=[local_security],client_max_size=64*1024)
+    app[DB],app[DATA_DIR] = Path(db),Path(data_dir)
+    app[DEFAULTS] = {**DEFAULT_SETTINGS,**(defaults or {})}
+    app[STORE] = ChatStore(app[DATA_DIR]/"conversations.sqlite")
+    app.add_routes([
+        web.get("/",index),web.get("/api/info",info),web.get("/api/chats",chats),
+        web.post("/api/chats",create_chat),web.get("/api/chats/{chat_id}/messages",messages),
+        web.post("/api/chats/{chat_id}/messages",add_message),
+        web.patch("/api/chats/{chat_id}",rename_chat),web.delete("/api/chats/{chat_id}",delete_chat),
+        web.get("/api/messages/{message_id}",message),
+        web.get("/api/messages/{message_id}/source/{number}",preview),
+        web.get("/api/messages/{message_id}/download",download),
+        web.static("/static",STATIC,show_index=False,follow_symlinks=False),
+    ])
+    if worker:
+        app.cleanup_ctx.append(start_worker)
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Local Query V3 financial research GUI")
+    parser.add_argument("--port",type=int,default=8765)
+    parser.add_argument("--model",default=DEFAULT_SETTINGS["model"])
+    parser.add_argument("--vision-model",help="Optional installed Ollama vision model for image-based research.")
+    parser.add_argument("--embedding-model",default=DEFAULT_SETTINGS["embed_model"])
+    parser.add_argument("--vector-backend",choices=["chroma","sqlite"],default="chroma")
+    parser.add_argument("--context",type=int,default=DEFAULT_SETTINGS["context"])
+    parser.add_argument("--top-files",type=int,default=DEFAULT_SETTINGS["top_files"])
+    parser.add_argument("--top-k",type=int,default=DEFAULT_SETTINGS["top_k"])
+    parser.add_argument("--db",type=Path,default=DATABASE,help="Path to an existing financial index.")
+    parser.add_argument("--data-dir",type=Path,default=ROOT/"web_data",help="Private chat and download directory.")
+    parser.add_argument("--no-llm",action="store_true",help="Use deterministic planning/retrieval only.")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    defaults = {"model":args.model,"vision_model":args.vision_model,"embed_model":args.embedding_model,"vector_backend":args.vector_backend,
+                "context":args.context,"top_files":args.top_files,"top_k":args.top_k,"llm":not args.no_llm}
+    web.run_app(make_app(db=args.db,data_dir=args.data_dir,defaults=defaults),host="127.0.0.1",port=args.port)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,159 @@
+"""Convert exact Query V3 outputs into safe Markdown, charts and source references."""
+import math
+import re
+import sqlite3
+from collections import defaultdict
+from pathlib import Path
+
+import pandas as pd
+from markdown_it import MarkdownIt
+
+from rag_v3.lookup import metric_name
+from rag_v3.query_plan import period_sort
+from rag_v3.store import digest
+
+# Reject model-generated HTML and external image loads. Original page previews
+# are served separately, only from matched indexed citations.
+MARKDOWN = MarkdownIt("commonmark", {"html":False, "breaks":True}).enable("table").disable("image")
+CITATION = re.compile(r"\[([^\[\]\n]+?)\s+\|\s+([^\[\]\n]+?)\s+\|\s+([^\[\]\n]+?)\]")
+
+
+def markdown_html(content):
+    return MARKDOWN.render(content)
+
+
+def cell(value):
+    if value is None or pd.isna(value):
+        return "—"
+    return str(value).replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ").replace("<", "&lt;")
+
+
+def dataframe_markdown(frame):
+    if frame.empty:
+        return "No structured values were recovered."
+    fields = ["company","label","metric","period","raw","value","unit","rank","scope","status","source","location"]
+    fields = [field for field in fields if field in frame]
+    if "source" in fields and "location" in fields:
+        frame = frame.copy()
+        frame["source"] = [f"[{row.company} | {row.source} | {row.location}]" for row in frame.itertuples()]
+        fields.remove("location")
+    lines = ["### Reported financial data",
+             "Check units, period, scope and source-status flags before using these figures.",
+             "", "| " + " | ".join(field.title() for field in fields) + " |",
+             "| " + " | ".join("---" for _ in fields) + " |"]
+    lines.extend("| " + " | ".join(cell(value) for value in row) + " |"
+                 for row in frame[fields].itertuples(index=False, name=None))
+    return "\n".join(lines)
+
+
+def chart_unit(unit, metric):
+    """Base values in V3 are fractional ratios or currencies in unscaled units."""
+    if unit in {"%", "bps"}:
+        return "%", 100
+    if unit == "count":
+        return "count", 1
+    currency = unit.split(" ")[0]
+    if currency in {"INR", "USD", "EUR", "GBP"}:
+        if "per share" in unit or "per share" in metric.lower() or metric.lower() in {"eps","dps"}:
+            return currency + " / share", 1
+        return currency, 1
+    return None, None
+
+
+def build_charts(frame):
+    """Use only compatible source-backed cells; never interpolate missing points."""
+    if frame.empty or not {"base","period","company","unit","status"} <= set(frame):
+        return []
+    groups = defaultdict(list)
+    missing = defaultdict(set)
+    for row in frame.to_dict("records"):
+        metric = str(row.get("metric") or metric_name(row.get("label",""))).upper()
+        period = str(row["period"])
+        if not period_sort(period):
+            continue
+        missing[metric].add((str(row["company"]),period))
+        status = str(row["status"]).lower()
+        if pd.isna(row["base"]) or any(term in status for term in
+                ("conflict","review only","forecast","incompatible","not ranked")):
+            continue
+        unit, factor = chart_unit(str(row["unit"]), metric)
+        if not unit:
+            continue
+        value = float(row["base"]) * factor
+        if math.isfinite(value):
+            groups[metric].append((str(row["company"]),period,unit,
+                                   str(row.get("scope") or "unspecified"),value))
+    charts = []
+    for metric, observations in groups.items():
+        units = {r[2] for r in observations}
+        scopes = {r[3] if r[3] != "nan" else "unspecified" for r in observations}
+        if len(units) != 1 or len(scopes) != 1:
+            continue
+        values = defaultdict(set)
+        for company, period, _, _, value in observations:
+            values[company,period].add(value)
+        # A conflicting duplicate is not chartable even if other periods are valid.
+        actual = {key: next(iter(v)) for key,v in values.items() if len(v)==1}
+        if len(actual) < 2:
+            continue
+        periods = sorted({p for _,p in missing[metric]},key=period_sort)
+        companies = sorted({c for c,_ in missing[metric]})
+        # Annual and quarterly values are not one continuous series.
+        granularity = {p.split()[0] if p.startswith(("Q","H")) else "date" if "-" in p else "FY" for p in periods}
+        kinds = {g[0] if g.startswith(("Q","H")) else g for g in granularity}
+        if len(kinds) > 1:
+            continue
+        unit = next(iter(units))
+        maximum = max(abs(v) for v in actual.values())
+        divisor = 1
+        if unit in {"INR","USD","EUR","GBP"}:
+            for threshold,label in [(1e9,"billion"),(1e6,"million"),(1e3,"thousand")]:
+                if maximum >= threshold:
+                    divisor,unit = threshold,unit+" "+label
+                    break
+        charts.append({"title":metric,"unit":unit,"periods":periods,
+                       "series":[{"name":company,"values":[actual[company,p]/divisor if (company,p) in actual else None for p in periods]}
+                                 for company in companies],
+                       "scope":next(iter(scopes)), "type":"line" if len(periods)>1 else "bar"})
+    return charts
+
+
+def references(text, db):
+    """Resolve citations by exact indexed company/file/location; no arbitrary paths."""
+    found = list(dict.fromkeys(tuple(part.strip() for part in match.groups())
+                               for match in CITATION.finditer(text.replace("\\|","|"))))
+    if not found:
+        return []
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    try:
+        result = []
+        for company, source, location in found:
+            row = con.execute("""SELECT p.id,p.page,f.path,f.digest FROM pages p JOIN files f
+                ON p.file_id=f.id WHERE f.company=? AND f.source=? AND p.location=?""",
+                (company,source,location)).fetchone()
+            if row:
+                result.append({"company":company,"file":source,"location":location,"page_id":row["id"],
+                               "digest":row["digest"],
+                               "preview":Path(row["path"]).suffix.lower() in {".pdf",".pptx",".ppt"}})
+        return result
+    finally:
+        con.close()
+
+
+def source_image(db, source):
+    """Only render an indexed page from the same report edition."""
+    from rag_v3.reader import page_image
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute("""SELECT f.path,f.digest,p.page FROM pages p JOIN files f ON f.id=p.file_id
+            WHERE p.id=? AND f.company=? AND f.source=? AND p.location=?""",
+            (source["page_id"],source["company"],source["file"],source["location"])).fetchone()
+    finally:
+        con.close()
+    if not row or not Path(row["path"]).is_file():
+        raise LookupError("The original report is no longer available.")
+    if row["digest"] != source.get("digest") or digest(Path(row["path"])) != row["digest"]:
+        raise LookupError("The original report changed. Re-ingest it before previewing.")
+    return page_image(dict(row))

@@ -217,7 +217,7 @@ Local source material, model weights, generated evidence indexes and exported wo
 
 ## Deployment boundary and roadmap
 
-The current implementation is a single-machine, single-writer research application with local Ollama and persistent SQLite/Chroma directories. It has no application-level authentication, authorization, tenant isolation, network API, scheduler or multi-user service controls. It is suitable for local demonstrations and evidence verification, not a claim of audited production readiness. Do not expose the Ollama endpoint or database directories directly to the Internet.
+The current implementation is a single-machine research application with local Ollama and persistent SQLite/Chroma directories. A loopback-only HTTP service supports a browser chat workspace, durable per-conversation history and a background query queue. It has no application-level user authentication, authorization, tenant isolation, scheduler or multi-user service controls. It is suitable for local demonstrations and evidence verification, not a claim of audited production readiness. Do not expose the web service, Ollama endpoint or database directories directly to the Internet.
 
 For future institutional or shared deployments:
 
@@ -228,3 +228,52 @@ For future institutional or shared deployments:
 5. Validate extraction, retrieval coverage, ranking, latency and citation quality with representative documents and human-reviewed benchmarks. Synthetic regression tests and local-model diagnostics cannot establish that every real filing is read correctly.
 
 These are future extensions; they are deliberately not documented as functionality already implemented.
+
+## Local web query architecture
+
+The existing notebook and public Python API remain supported. `query_web.py`
+starts the application in `rag_web/` without modifying the ingestion flow.
+
+```mermaid
+flowchart LR
+    B[Browser chat workspace] --> A[Loopback HTTP API]
+    A --> C[(Private SQLite conversation store)]
+    C --> W[Durable FIFO worker]
+    W --> H[Context resolver]
+    H --> Q[Query V3 answer_question]
+    Q --> E[(Financial SQLite and Chroma)]
+    Q --> O[Local Ollama]
+    Q --> V[Structured chart data and citations]
+    V --> C
+    B --> P[Original source preview / Excel download]
+    P --> C
+```
+
+| Component | Responsibility |
+| --- | --- |
+| `rag_web/app.py` | Validated HTTP endpoints, loopback and browser-origin safeguards, asynchronous worker lifecycle, source/Excel delivery |
+| `rag_web/storage.py` | SQLite WAL chat/message store, indexed pagination, latest and relevant older turns, atomic job claims and cascading chat deletion |
+| `rag_web/context.py` | Deterministic simple follow-ups and local-LLM rewrite of complex follow-ups; auditable standalone retrieval question, explicit filter checks |
+| `rag_web/worker.py` | Serialized GPU-heavy retrieval, progress, durable completion/error state and generated workbook management |
+| `rag_web/presentation.py` | HTML-disabled Markdown rendering, exact indexed source-reference matching, fingerprint-checked page rendering, conservative numeric chart specification |
+| `rag_web/static/` | Responsive browser UI, conversation navigation, Markdown/tables, canvas charts, source previews and download links |
+
+Queries use an optional `on_data` callback on `answer_question` to capture the
+same structured frame used by the answer or comparison (no duplicated lookup
+or LLM-generated chart values). Percentages convert fractional base units to
+percentage points; currencies are displayed in labelled base multiples. Missing
+observations remain null, and incompatible financial scopes/units or conflicting
+values are excluded from charts. Source previews use the cited file, location
+and indexed SHA-256 hash; no arbitrary browser-supplied path is opened.
+
+Chat messages and job state live in `web_data/conversations.sqlite`, independently
+of source ingestion, and generated web workbooks in `web_data/exports/`.
+The browser loads chats/messages in pages and polls only in-flight replies.
+The entire chat is kept on disk while per-request model context is bounded to
+recent turns and a few earlier matching turns. Context resolution is not a
+source of financial evidence; Query V3 retrieves new evidence for each resolved
+request. Disk space and hardware throughput, not a fixed chat-count setting,
+limit capacity. This design deliberately runs one queue worker in one server
+process for local Ollama. For a multi-user service, replace the local queue and
+chat store with appropriate shared services, add authenticated authorization and
+tenant-scoped evidence, and load test concurrency before deployment.

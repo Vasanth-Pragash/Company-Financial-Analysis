@@ -196,7 +196,7 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
                     overflow="batch", embed_model="nomic-embed-text", vector_backend="chroma",
                     progress=print, llm=True, rerank_model=None, show_retrieval=True,
                     metrics=None, statements=None, periods=None, scope=None, pages=None,
-                    annual_only=False, include_nonactual=False):
+                    annual_only=False, include_nonactual=False, on_data=None):
     """Ask naturally. Explicit filters/modes remain optional backward-compatible overrides."""
     if mode not in {"auto","data","search","hybrid","full","vision"}:
         raise ValueError("Choose auto/data/search/hybrid/full/vision.")
@@ -234,6 +234,9 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
         fiscal.update({c:3 for c in plan.companies if c not in fiscal})
         result = compare(plan,data,fiscal)
         result.attrs["plan"] = plan
+        # Optional UI hook: expose the exact ranked data, not a second lookup.
+        if on_data is not None:
+            on_data(result)
         if mode=="data": return result
         answer = comparison_markdown(result,plan)
         missing = result[result.base.isna()]
@@ -254,7 +257,11 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
         if missing: progress("Missing structured evidence: " + ", ".join(sorted(missing)))
         data.attrs["plan"] = plan
         data.attrs["missing_metrics"] = sorted(missing)
-        if mode=="data" or (not missing and data.base.notna().any()): return data[fields]
+        if mode=="data" or (not missing and data.base.notna().any()):
+            result = data[fields]
+            if on_data is not None:
+                on_data(result)
+            return result
         # All evidence is review-only or some metrics are absent: keep the rows,
         # and continue to focused source research rather than throwing them away.
     retrieved = retrieval_run(plan,docs,**options)

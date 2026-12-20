@@ -1,0 +1,89 @@
+"""Single-machine query worker. Keep GPU-heavy work off the web event loop."""
+import logging
+import re
+from pathlib import Path
+
+import pandas as pd
+
+from rag_v3.query import answer_question
+from .context import resolve_question
+from .presentation import build_charts, dataframe_markdown, references
+
+LOG = logging.getLogger(__name__)
+
+DEFAULT_SETTINGS = {
+    "model":"qwen3:14b", "embed_model":"nomic-embed-text", "vector_backend":"chroma",
+    "mode":"auto", "context":16384, "top_k":8, "top_files":10, "llm":True,
+}
+
+
+def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
+    message_id = job["id"]
+    user = store.previous_user(job)
+    if not user:
+        store.finish(message_id,"No question found.",{},status="error")
+        return
+    question = user["content"]
+    settings = {**DEFAULT_SETTINGS, **(defaults or {}), **job["payload"].get("settings",{})}
+    vision_model = settings.pop("vision_model",None)
+    progress = lambda text: store.progress(message_id, text)
+    standalone = question
+    export = None
+    try:
+        history = store.relevant_history(job["chat_id"], user["seq"], question)
+        if history:
+            progress("Resolving conversation context")
+            standalone, clarification = resolve_question(question,history,db=db,
+                model=settings["model"],llm=settings["llm"],context=settings["context"])
+            if clarification:
+                store.finish(message_id,clarification,{})
+                return
+        frames = []
+        # Explicit workbook requests receive a unique private path. Never let
+        # user/model text control a download path or overwrite an existing file.
+        export = Path(data_dir) / "exports" / (message_id + ".xlsx")
+        options = dict(settings, db=db, progress=progress, on_data=frames.append)
+        if settings["mode"] == "vision" and vision_model:
+            options["model"] = vision_model
+        if re.search(r"\b(?:excel|xlsx)\b",standalone,re.I):
+            options["excel"] = export
+        result = answer(standalone, **options)
+        payload = {}
+        if isinstance(result,pd.DataFrame):
+            content = dataframe_markdown(result)
+            if not frames:
+                frames.append(result)
+        elif isinstance(result,Path):
+            if result.resolve() != export.resolve() or not export.is_file():
+                raise ValueError("Unexpected export destination.")
+            content = "### Financial workbook ready\nYour Excel export preserves the reported values, units, source references and review flags."
+            payload["download"] = True
+        else:
+            content = str(result)
+        # Presentation enhancements must not discard a completed research answer.
+        visual_request = bool(re.search(r"\b(chart|graph|image|visual|plot|figure)\b|\bshow\b.*\b(?:page|slide)\b",standalone,re.I))
+        try:
+            # Full statements may have hundreds of line items; keep them tabular
+            # unless the user explicitly asks for visuals.
+            plan = frames[-1].attrs.get("plan") if frames else None
+            payload["charts"] = build_charts(frames[-1]) if frames and (visual_request or not getattr(plan,"statements",[])) else []
+        except Exception:
+            LOG.exception("Could not generate chart presentation")
+            payload["charts"] = []
+        try:
+            payload["sources"] = references(content,db)
+        except Exception:
+            LOG.exception("Could not resolve source preview references")
+            payload["sources"] = []
+        payload["visual_request"] = visual_request
+        if not store.finish(message_id,content,payload,standalone) and export.is_file():
+            export.unlink()
+    except Exception as error:
+        LOG.exception("Query failed for message %s",message_id)
+        if export and export.is_file():
+            export.unlink()
+        # Expected query errors are useful to the analyst. Internal exceptions
+        # can contain private paths or stack traces; keep them in local logs.
+        explanation = str(error) if isinstance(error,(LookupError,FileNotFoundError)) else (
+            "Query V3 could not finish this request. Check that Ollama and the financial index are available, then try again. Details are in the server console.")
+        store.finish(message_id,explanation,{},standalone,status="error")

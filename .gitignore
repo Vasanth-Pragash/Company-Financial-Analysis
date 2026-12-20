@@ -39,3 +39,6 @@ __pycache__/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Private web chat history and generated downloads
+web_data/

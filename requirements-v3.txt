@@ -11,3 +11,6 @@ ipykernel
 nbformat
 Pillow>=10.0
 chromadb>=1.5.9,<2
+
+aiohttp>=3.9,<4
+markdown-it-py>=3,<5

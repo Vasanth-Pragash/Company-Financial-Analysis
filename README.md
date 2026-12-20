@@ -63,6 +63,67 @@ For Jupyter, optionally install the notebook application into the same environme
 
 Alternatively, open the notebooks in PyCharm or VS Code and select `.venv\Scripts\python.exe` as their interpreter/kernel. On macOS or Linux use `.venv/bin/python` in place of the Windows executable.
 
+## Query V3 web workspace
+
+Run the browser-based chat interface from the repository root (the existing
+financial index is reused; no re-ingestion is necessary):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-v3.txt
+.\.venv\Scripts\python.exe query_web.py
+```
+
+Open **http://127.0.0.1:8765** in your PC's browser. Keep the terminal running;
+press Ctrl+C to stop the service. In PyCharm, running `query_web.py` with the
+project `.venv` interpreter is equivalent. Start Ollama for narrative and
+hybrid research. The **Structured data** mode can retrieve indexed financial
+cells without model generation, although a complex follow-up may still use the
+local model to resolve its context.
+
+- Start, reopen, search, rename or delete conversations. Complete messages are
+  recorded in `web_data/conversations.sqlite`, separate from the financial index.
+- Follow-up questions use recent conversation turns and relevant older turns;
+  the resolved standalone question is visible under the answer when changed.
+  The numeric answer is retrieved independently from source evidence, not copied
+  from old generated responses. Ambiguity may require clarification.
+- Answers support Markdown, scrollable financial tables, source citations,
+  percentage/currency-labelled charts and original PDF/slide previews. Charts
+  come from structured Query V3 data, never model-invented series. Missing,
+  conflicting and incompatible observations are not interpolated. PowerPoint
+  page rendering requires LibreOffice.
+- Request Excel exports in plain English to download a generated workbook from
+  the conversation. Deleting a conversation also removes its associated web
+  exports; it does not delete source files or financial evidence.
+- Questions run in a durable FIFO background queue. Switch to another chat or
+  close the browser while the server works. Progress updates are live; the
+  final response appears when the existing Query V3 pipeline finishes. Pending
+  jobs resume after restart; an interrupted in-flight answer is marked for retry.
+
+Defaults match the notebook (`qwen3:14b`, `nomic-embed-text`, Chroma, 16,384
+context, 10 files and 8 pages per retrieval shot). Customize with, for example:
+
+```powershell
+.\.venv\Scripts\python.exe query_web.py --context 16384 --top-files 10 --top-k 8
+# Optional: expose Vision research mode only if this model is already installed.
+.\.venv\Scripts\python.exe query_web.py --vision-model qwen2.5-vl:7b
+# Alternative port, or deterministic-only session for inspection:
+.\.venv\Scripts\python.exe query_web.py --port 8766 --no-llm
+```
+
+Run `query_web.py --help` for server, model, index and private chat-storage
+options. The browser service binds only to loopback by design. It is a
+single-user local workspace, not an authenticated public hosting solution. Do
+not port-forward it or expose its databases/Ollama endpoint to the Internet.
+The local GPU workload is serialized to avoid competing model requests;
+institutional multi-user deployment would require authentication, user/tenant
+isolation, a shared job service and appropriate secured storage.
+
+Run the offline web regression tests using:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest test_web_v3 -v
+```
+
 **After changing the source code or pulling an update, restart the notebook kernel and rerun the setup cell.** Python modules already loaded in a long-lived kernel do not automatically expose newly added functions. The query notebook prints its interpreter and `rag_v3` package path to make this easy to diagnose.
 
 ## Use your own financial documents
@@ -211,6 +272,7 @@ DCF bridge helpers: `inspect_dcf_template`, `read_template_range`, `export_evide
 | `index_v3/financial_v3.sqlite` | Authoritative evidence cache, extraction audit and page checkpoints |
 | `index_v3/financial_v3.chroma/` | Derived persistent local ChromaDB HNSW cosine index |
 | `exports_v3/` | New structured Excel workbooks |
+| `web_data/` | Private conversations, query jobs and web workbook downloads |
 
 Normal reruns skip unchanged files and cached current-policy page reads. Changed source files need re-ingestion. `refresh_enrichment=True` deliberately revisits selected pages; `force=True` rebuilds native extraction for selected files. To inspect/retry a page, select the exact company/filename with `page_numbers=[...]`, optionally disable embeddings during the retry, then re-embed affected files. Keep backup copies of original data. Do not delete SQLite to rebuild Chroma.
 
@@ -222,31 +284,32 @@ After an unchanged source corpus receives query-code updates, restart the notebo
 | --- | --- |
 | [`injest_v3.ipynb`](injest_v3.ipynb), [`query_v3.ipynb`](query_v3.ipynb) | Main user workflows: build and question the index |
 | [`rag_v3/`](rag_v3/) | Application modules, including current selective ingestion and query orchestration |
+| [`query_web.py`](query_web.py), [`rag_web/`](rag_web/) | Local browser workspace and persistent chat service |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Implementation and design reference |
 | [`demo.py`](demo.py) | Offline fictional-data example |
 | [`check_ollama_v3.py`](check_ollama_v3.py) | Optional real local-model diagnostics |
-| `test_rag_v3.py`, `test_semantic_v3.py`, `test_selective_v3.py`, `test_query_v3.py` | Regression tests |
+| `test_rag_v3.py`, `test_semantic_v3.py`, `test_selective_v3.py`, `test_query_v3.py`, `test_web_v3.py` | Regression tests |
 | [`requirements-v3.txt`](requirements-v3.txt) | Python dependencies |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CITATION.cff`](CITATION.cff), [`LICENSE`](LICENSE) | Contribution, attribution and license information |
 
 ## Testing
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_rag_v3 test_semantic_v3 test_selective_v3 test_query_v3
+.\.venv\Scripts\python.exe -m unittest -v test_rag_v3 test_semantic_v3 test_selective_v3 test_query_v3 test_web_v3
 ```
 
 Regression checks exercise deterministic extraction, unit and period handling, source provenance, Excel output, selective visual/OCR routing and recovery, index revisions, query planning, partial-vector fallback and peer comparisons. Tests that require specific local real reports or an existing index can be skipped if those fixtures are absent. Simulated model responses test control flow, not actual LLM accuracy. Use the live-model diagnostic and independently check selected source pages on your hardware.
 
 ## GitHub publishing checklist
 
-- Include both notebooks, all of `rag_v3/` (including newly added modules), the tests, requirements, README and architecture documents. Committing notebooks without their imported modules will break a fresh checkout.
+- Include both notebooks, all of `rag_v3/` and `rag_web/` (including newly added modules), `query_web.py`, the tests, requirements, README and architecture documents. Committing notebooks without their imported modules will break a fresh checkout.
 - Clear notebook outputs and inspect any notebook source examples before publishing; outputs can contain proprietary financial excerpts, local paths and logs. The `.gitignore` excludes source document libraries, database/vector indexes, exports, virtual environments and common credentials; it does **not** scrub outputs inside tracked notebooks.
 - Do not commit experimental scratch notebooks, private source documents, generated indexes/workbooks, credentials or model weights. Review `git status` and `git diff --cached --stat` before committing.
 - Test a fresh kernel with your project's environment. A fresh clone needs its own documents and local index built from those documents.
 
 ## Deployment and limitations
 
-V3 is a single-machine, single-writer research application using local persistent storage. It is not yet a secured multi-user service, an automated financial-data warehouse, a web API, a point-in-time backtesting engine or a production valuation engine. File types, OCR availability, model quality, layouts and terminology affect accuracy. Retrieval can miss relevant evidence, and synthesis can omit or misinterpret details. Source verification remains essential. See [ARCHITECTURE.md](ARCHITECTURE.md#deployment-boundary-and-roadmap) for future deployment and earnings-event research design.
+V3 is a single-machine research application using local persistent storage and an optional loopback-only browser chat service. It is not yet a secured multi-user service, an automated financial-data warehouse, a publicly exposed API, a point-in-time backtesting engine or a production valuation engine. File types, OCR availability, model quality, layouts and terminology affect accuracy. Retrieval can miss relevant evidence, and synthesis can omit or misinterpret details. Source verification remains essential. See [ARCHITECTURE.md](ARCHITECTURE.md#deployment-boundary-and-roadmap) for future deployment and earnings-event research design.
 
 ## Credit and license
 
