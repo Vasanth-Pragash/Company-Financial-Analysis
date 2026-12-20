@@ -135,7 +135,7 @@ class QueryRegression(unittest.TestCase):
         planner.return_value.chat.return_value={"message":{"content":'{"companies":["ALPHA","BETA"],"sub_questions":["management commentary"]}'}}
         client.return_value.chat.return_value={"message":{"content":"synthesis without valid citation"}}
         result=answer_question("Explain the latest earnings call for Alpha Bank and Beta Bank",db=self.db,mode="search",
-                               llm=True,show_retrieval=False,model="qwen3:14b")
+                               llm=True,show_retrieval=False,model="qwen3:14b",audit=True)
         self.assertEqual(reader.call_count,2)
         self.assertIn("### ALPHA",result)
         self.assertIn("### BETA",result)

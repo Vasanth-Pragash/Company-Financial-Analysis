@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .lookup import ALIASES, metric_name, normalize, requested
+from .metrics import discover_metrics, metric_rule
 from .periods import period, year
 from .store import DATABASE, as_list, connect
 
@@ -132,6 +133,7 @@ class QueryPlan:
     narrative: bool
     sub_questions: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    metric_overrides: dict = field(default_factory=dict)
 
 
 def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=None,
@@ -156,8 +158,7 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
     comparison = bool(re.search(r"\b(compare|comparison|rank|ranking|peer[s]?|versus|vs|across|benchmark)\b", question, re.I))
     banks = [c for c, e in registry.items() if any(contains(a, "bank") or "bank" in a.casefold() for a in e["aliases"])]
     peer_group = bool(re.search(r"\b(?:all|other|indexed|available|multiple|peer)\s+banks?\b|\b(?:banking peers|banks|its peers)\b", question, re.I))
-    banking_metrics = {"nim","nii","gnpa","nnpa","casa","crar","pcr","rwa","yield on advances"}
-    inferred_banks = company is None and not explicit_files and not names and not peer_group and banks and set(parsed["metrics"]) & banking_metrics
+    inferred_banks = company is None and not explicit_files and not names and not peer_group and banks and any(metric_rule(m).sector=="banking" for m in parsed["metrics"])
     if inferred_banks:
         names = banks.copy()
     if company is None and not explicit_files and len(names)==1 and names[0] in banks and re.search(r"\bpeers\b",question,re.I):
@@ -170,13 +171,19 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
         notes.append("Banking metrics without a named company: comparing indexed banks.")
     if not names:
         names = list(registry)
-        notes.append("No unambiguous company name; searching the indexed corpus rather than assuming KVB.")
+        if not re.search(r"\b(?:all|indexed|available)\s+companies\b",question,re.I):
+            notes.append("No unambiguous company name; searching the indexed corpus rather than assuming KVB.")
     doc_types = [kind for kind, pattern in TYPES.items() if re.search(pattern, question, re.I)]
     if annual_only: doc_types = ["annual report"]
     dates = query_periods(question) if periods is None else [period(str(p)) or str(p) for p in as_list(periods)]
     location = re.search(r"\b(?:page|slide)\s+(\d+)\b", question, re.I)
-    narrative = bool(re.search(r"\b(why|explain|drivers?|analy[sz]e|summari[sz]e|guidance|outlook|forecast|expectations?|target|thesis|strategy|risks?|impact)\b", question, re.I))
-    plan = QueryPlan(question, names, [metric_name(m) for m in (as_list(metrics) if metrics is not None else parsed["metrics"])],
+    narrative = bool(re.search(r"\b(why|explain|drivers?|analy[sz]e|summari[sz]e|guidance|outlook|forecast|expectations?|target|thesis|strategy|risks?|impact|affect(?:s|ed|ing)?|caus(?:e|es|ed|ing)|factors?|reasons?)\b", question, re.I))
+    if metrics is None and not parsed["statements"] and (not narrative or not parsed["metrics"]):
+        discovered = discover_metrics(question,db,names)
+        if discovered:
+            parsed = requested(question,extra_metrics=discovered)
+    requested_metrics = list(dict.fromkeys(metric_name(m) for m in (as_list(metrics) if metrics is not None else parsed["metrics"])))
+    plan = QueryPlan(question, names, requested_metrics,
                      dates, as_list(statements) if statements is not None else parsed["statements"], scope or parsed["scope"],
                      doc_types, explicit_files or None, as_list(pages) or ([int(location[1])] if location else None),
                      bool(re.search(r"\b(latest|most recent|newest|current)\b", question, re.I)) and not dates,
@@ -199,7 +206,8 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
                 value = data.get(key, [])
                 return [s.strip() for s in value if isinstance(s,str) and s.strip()] if isinstance(value,list) else []
             selected = [c for c in strings("companies") if c in registry]
-            if (not detected or inferred_banks) and selected and company is None and not explicit_files:
+            explicit_group = peer_group or bool(re.search(r"\b(?:all|indexed|available)\s+companies\b",question,re.I))
+            if (not detected or inferred_banks) and selected and company is None and not explicit_files and not explicit_group:
                 plan.companies = selected
                 plan.notes = ["Company scope inferred by local query planner: " + ", ".join(selected)]
             # For clearly parsed quantitative requests, do not add unasked metrics

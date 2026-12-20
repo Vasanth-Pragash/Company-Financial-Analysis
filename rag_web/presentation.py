@@ -18,7 +18,16 @@ MARKDOWN = MarkdownIt("commonmark", {"html":False, "breaks":True}).enable("table
 CITATION = re.compile(r"\[([^\[\]\n]+?)\s+\|\s+([^\[\]\n]+?)\s+\|\s+([^\[\]\n]+?)\]")
 
 
-def markdown_html(content):
+def markdown_html(content, sources=()):
+    # Preserve exact original citations in stored Markdown and exports, but
+    # render the client-facing table with shorter, numbered source references.
+    if sources:
+        mapping = {(source["company"],source["file"],source["location"]):i+1 for i,source in enumerate(sources)}
+        pattern = re.compile(r"\[([^\[\]\n]+?)\s+\\?\|\s+([^\[\]\n]+?)\s+\\?\|\s+([^\[\]\n]+?)\]")
+        def shorten(match):
+            key = tuple(text.strip() for text in match.groups())
+            return f"Source {mapping[key]} ({key[2]})" if key in mapping else match[0]
+        content = pattern.sub(shorten,content)
     return MARKDOWN.render(content)
 
 
@@ -31,7 +40,7 @@ def cell(value):
 def dataframe_markdown(frame):
     if frame.empty:
         return "No structured values were recovered."
-    fields = ["company","label","metric","period","raw","value","unit","rank","scope","basis","qualification","status","source","location","source_quote"]
+    fields = ["company","label","metric","period","raw","value","unit","rank","scope","basis","qualification","status","source","location"]
     fields = [field for field in fields if field in frame]
     if "source" in fields and "location" in fields:
         frame = frame.copy()
@@ -52,6 +61,8 @@ def chart_unit(unit, metric):
         return "%", 100
     if unit == "count":
         return "count", 1
+    if unit in {"multiple","days"}:
+        return "x" if unit=="multiple" else "days",1
     currency = unit.split(" ")[0]
     if currency in {"INR", "USD", "EUR", "GBP"}:
         if "per share" in unit or "per share" in metric.lower() or metric.lower() in {"eps","dps"}:
@@ -92,7 +103,8 @@ def build_charts(frame):
     for metric, observations in groups.items():
         units = {r[2] for r in observations}
         scopes = {r[3] if r[3] != "nan" else "unspecified" for r in observations}
-        if len(units) != 1 or len(scopes) != 1:
+        known_scopes = scopes-{"unspecified",""}
+        if len(units) != 1 or len(known_scopes)>1:
             continue
         values = defaultdict(set)
         for company, period, _, _, value in observations:
@@ -120,7 +132,7 @@ def build_charts(frame):
                        "series":[{"name":company,"values":[actual[company,p]/divisor if (company,p) in actual else None for p in periods],
                                   "notes":["; ".join(sorted(qualifications[metric,company,p])) for p in periods]}
                                  for company in companies],
-                       "scope":next(iter(scopes)), "type":"line" if len(periods)>1 else "bar"})
+                       "scope":next(iter(known_scopes)) if len(scopes)==1 and known_scopes else "unspecified" if not known_scopes else "partly unspecified", "type":"line" if len(periods)>1 else "bar"})
     return charts
 
 

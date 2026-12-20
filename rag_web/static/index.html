@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Company Financial Analysis</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>Company Financial Analysis</strong></div></div>
+      <button class="new-chat" id="new-chat"><span class="plus">+</span> New conversation <span class="shortcut">Ctrl K</span></button>
+      <div class="search-box"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search conversations" aria-label="Search conversations"></div>
+      <div class="history-heading">Conversations</div>
+      <nav class="history" id="history" aria-label="Saved conversations"></nav>
+      <button class="load-chats hidden" id="load-chats">Load more</button>
+      <div class="sidebar-footer">
+        <div class="backup-actions" aria-label="Chat backups">
+          <button id="export-chats" class="backup-button" title="Download all chats and data as a ZIP backup"><span aria-hidden="true">↓</span> Export chats</button>
+          <button id="import-chats" class="backup-button" title="Restore chats from a ZIP backup"><span aria-hidden="true">↑</span> Import chats</button>
+        </div>
+        <div class="index-panel"><div class="index-title"><span class="signal" id="signal"></span><span id="index-status">Checking index…</span></div><div id="index-count" class="index-count"></div><div id="index-companies" class="index-companies"></div></div>
+        <div class="local-note"><span class="local-mark">◉</span> Private local workspace</div>
+      </div>
+    </aside>
+    <div class="backdrop" id="backdrop"></div>
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-button mobile-only" id="menu" title="Open conversations" aria-label="Open conversations">☰</button>
+        <div class="top-heading"><span class="top-label">RESEARCH WORKSPACE</span><h1 id="chat-title">New conversation</h1></div>
+        <div class="top-right"><span class="model-indicator"><span class="model-dot"></span><span id="model">Local model</span></span><button id="chat-menu" class="icon-button hidden" aria-label="Conversation actions" title="Conversation actions">···</button></div>
+      </header>
+      <div class="conversation" id="conversation">
+        <div class="thread" id="thread" aria-live="polite"></div>
+        <section class="welcome" id="welcome">
+          <div class="welcome-inner">
+            <div class="hero-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+            <p class="eyebrow">YOUR FINANCIAL RESEARCH ASSISTANT</p>
+            <h2>What would you like<br>to research today?</h2>
+            <p class="welcome-copy">Ask across your indexed annual reports, investor presentations and earnings calls. Compare reported metrics, explore management commentary, and trace figures back to their sources.</p>
+            <div class="suggestion-heading">Explore your documents</div>
+            <div class="suggestions" id="suggestions"></div>
+          </div>
+        </section>
+      </div>
+      <div class="composer-wrap">
+        <div class="composer-inner">
+          <div id="notice" class="notice hidden" role="alert"></div>
+          <form class="composer" id="composer">
+            <label class="sr-only" for="question">Ask a financial research question</label>
+            <textarea id="question" rows="2" maxlength="12000" placeholder="Ask a question about your indexed companies…"></textarea>
+            <div class="composer-actions">
+              <div class="mode-control"><span class="mode-icon">≋</span><select id="mode" aria-label="Research mode"><option value="auto">Auto research</option><option value="data">Structured data</option><option value="search">Keyword research</option><option value="hybrid">Hybrid research</option><option value="full">Full-source reading</option></select></div>
+              <span class="composer-hint" id="composer-hint">Enter to send · Shift+Enter for a new line</span>
+              <button class="send" id="send" type="submit" aria-label="Send question" title="Send question" disabled>↑</button>
+            </div>
+          </form>
+          <p class="disclaimer">Verify financial figures against the original filing. Chat and data storage is not guaranteed; <button id="backup-reminder" class="backup-reminder" type="button">export your chats regularly</button> to keep a backup.</p>
+          <footer class="project-footer"><span>Made with <span class="footer-heart" aria-label="love">♥</span> by <strong>Vasanth Pragash</strong></span><span class="footer-separator" aria-hidden="true">·</span><a href="https://github.com/Vasanth-Pragash/Company-Financial-Analysis" target="_blank" rel="noopener noreferrer">GitHub ↗</a></footer>
+        </div>
+      </div>
+    </main>
+  </div>
+  <dialog id="action-dialog"><div class="dialog-content"><h2 id="action-title"></h2><p id="action-description"></p><input id="rename-title" class="hidden" maxlength="100" aria-label="Conversation title"><div class="dialog-buttons"><button id="action-cancel" class="secondary">Cancel</button><button id="action-confirm" class="primary">Confirm</button></div></div></dialog>
+  <dialog id="menu-dialog"><div class="dialog-content menu-content"><h2>Conversation</h2><button id="rename-menu" class="menu-action">Rename conversation</button><button id="export-menu" class="menu-action">Export this conversation</button><button id="delete-menu" class="menu-action danger-text">Delete conversation</button><button id="menu-cancel" class="secondary">Cancel</button></div></dialog>
+  <dialog id="import-dialog"><div class="dialog-content import-content"><h2>Import chat backup</h2><p>Restore conversations, charts, citations and generated workbooks from a trusted ZIP backup. Restored conversations are added as new copies; existing chats and the financial index are not replaced.</p><label class="file-label" for="backup-file">Backup ZIP file</label><input id="backup-file" type="file" accept=".zip,application/zip"><p class="backup-limit">Maximum backup size: 128 MiB. Original reports and embeddings are not included.</p><p id="import-status" class="import-status" role="status" aria-live="polite"></p><div class="dialog-buttons"><button id="import-cancel" class="secondary">Cancel</button><button id="import-confirm" class="primary" disabled>Import chats</button></div></div></dialog>
+  <dialog id="preview-dialog" class="preview-dialog"><div class="preview-header"><div><h2 id="preview-title">Source preview</h2><p id="preview-location"></p></div><button id="preview-close" class="icon-button" aria-label="Close source preview">×</button></div><div id="preview-body" class="preview-body"></div></dialog>
+</body>
+</html>

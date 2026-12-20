@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from rag_v3.query import answer_question
+from rag_v3.comparison import comparison_markdown, comparison_audit_markdown
 from .context import resolve_question
 from .presentation import build_charts, dataframe_markdown, references
 
@@ -40,10 +41,11 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
                 store.finish(message_id,clarification,{})
                 return
         frames = []
+        audit_details = []
         # Explicit workbook requests receive a unique private path. Never let
         # user/model text control a download path or overwrite an existing file.
         export = Path(data_dir) / "exports" / (message_id + ".xlsx")
-        options = dict(settings, db=db, progress=progress, on_data=frames.append)
+        options = dict(settings, db=db, progress=progress, on_data=frames.append, on_audit=audit_details.append)
         if settings["mode"] == "vision" and vision_model:
             options["model"] = vision_model
         elif settings["mode"] == "auto" and vision_model:
@@ -53,7 +55,8 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         result = answer(standalone, **options)
         payload = {}
         if isinstance(result,pd.DataFrame):
-            content = dataframe_markdown(result)
+            plan = result.attrs.get("plan")
+            content = comparison_markdown(result,plan) if plan and {"metric","candidates","rank_direction"}<=set(result) else dataframe_markdown(result)
             if not frames:
                 frames.append(result)
         elif isinstance(result,Path):
@@ -63,6 +66,11 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
             payload["download"] = True
         else:
             content = str(result)
+        if frames and {"candidates","source_quote","base"}<=set(frames[-1]):
+            details = comparison_audit_markdown(frames[-1])
+            if details: audit_details.insert(0,details)
+        audit = "\n\n".join(audit_details)
+        if audit: payload["audit"] = audit
         # Presentation enhancements must not discard a completed research answer.
         visual_request = bool(re.search(r"\b(chart|graph|image|visual|plot|figure)\b|\bshow\b.*\b(?:page|slide)\b",standalone,re.I))
         try:
@@ -74,7 +82,7 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
             LOG.exception("Could not generate chart presentation")
             payload["charts"] = []
         try:
-            payload["sources"] = references(content,db)
+            payload["sources"] = references(content+"\n"+audit,db)
         except Exception:
             LOG.exception("Could not resolve source preview references")
             payload["sources"] = []

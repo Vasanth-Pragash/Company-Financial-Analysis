@@ -9,6 +9,7 @@ import pandas as pd
 
 from .cached_layout import recovered_pages
 from .layout import qualification
+from .metrics import ALIASES, normalize, metric_name
 from .periods import matches
 from .store import DATABASE, as_list, digest, pages as read_pages
 
@@ -17,52 +18,9 @@ STATEMENTS = {
     "income_statement": ("income statement", "profit and loss", "profit loss", "p l"),
     "cash_flow": ("cash flow", "cashflow", "statement of cash flows"),
 }
-# Only use synonyms for the same measure. For example, cost of deposits
-# must never satisfy a request for cost of funds.
-ALIASES = {
-    "nim": ("net interest margin", "net interest margins"),
-    "nii": ("net interest income",),
-    "roe": ("return on equity", "standalone return on equity", "consolidated return on equity", "return on average equity"),
-    "roa": ("return on assets", "return on asset", "return on average assets"),
-    "eps": ("earnings per share", "basic earnings per share", "diluted earnings per share"),
-    "net profit": ("pat", "profit after tax", "profit for the year", "profit for the period"),
-    "capital": ("share capital", "paid up capital"),
-    "cost of funds": ("cost of fund",),
-    "cost of deposits": ("cost of deposit",),
-    "gnpa": ("gross npa", "gross npa ratio", "gnpa ratio", "gross non performing assets", "gross non performing asset ratio", "gross non performing assets ratio"),
-    "nnpa": ("net npa", "net npa ratio", "nnpa ratio", "net non performing assets", "net non performing asset ratio", "net non performing assets ratio"),
-    "crar": ("capital adequacy ratio", "car"), "pcr": ("provision coverage ratio",),
-    "rwa": ("risk weighted assets",), "operating profit": ("ppop",),
-    "deposits": ("total deposits",), "advances": ("total advances", "credit"), "interest earned": (),
-    "other income": (), "total income": (), "operating expenses": ("opex",),
-    "yield on advances": (), "borrowings": (), "investments": (), "fixed assets": (),
-    "revenue": ("sales", "net sales", "income from operations", "topline"), "ebitda": (), "dividend paid": (), "net income": (),
-    "pbt": ("profit before tax",), "npm": ("net profit margin",),
-    "casa": ("casa ratio", "current account savings account"),
-    "lcr": ("liquidity coverage ratio",), "cet1": ("common equity tier 1",),
-    "fcf": ("free cash flow",), "gross margin": ("gross profit margin",),
-    "operating margin": ("ebit margin",), "ebitda margin": (),
-    "cash flow from operations": ("operating cash flow", "cash from operating activities", "cfo"),
-    "capex": ("capital expenditure", "purchase of fixed assets"),
-}
 
 
-def normalize(text):
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
-
-
-def metric_name(label):
-    name = normalize(label)
-    name = re.sub(r" (?:in )?(?:(?:rs|inr|usd) )?(?:crores?|cr|lakhs?|mn|millions?|thousands?|percent|rs|inr|usd|bps)$", "", name)
-    # Preserve adjusted/unadjusted and restated as metadata; only normalize
-    # an explicit basis prefix when the remaining name is a recognized metric.
-    base = re.sub(r"^(?:adjusted|unadjusted|normalized|normalised|restated) ","",name)
-    if any(base==key or base in names for key,names in ALIASES.items()):
-        name = base
-    return next((key for key, names in ALIASES.items() if name in names), name)
-
-
-def requested(question):
+def requested(question, extra_metrics=()):
     """Parse common spreadsheet requests. Custom labels go in metrics=[...]."""
     q = normalize(question)
     def mentioned(names):
@@ -79,7 +37,7 @@ def requested(question):
     # Prefer the longest overlapping metric name, e.g. net profit margin
     # is not a request for both net profit and its margin.
     spans = []
-    for key, aliases in ALIASES.items():
+    for key, aliases in {**{normalize(name):() for name in quoted},**{name:() for name in extra_metrics},**ALIASES}.items():
         for alias in (key, *aliases):
             spans.extend((m.start(),m.end(),key) for m in re.finditer(r"(?<!\w)"+re.escape(alias)+r"(?!\w)",q))
     selected = []
@@ -91,7 +49,7 @@ def requested(question):
     metrics = list(dict.fromkeys(key for _,key in sorted(selected)))
     if kinds == ["cash_flow"] and "cash flow from operations" in metrics and not re.search(r"cash flow statement|statement of cash flows",q):
         kinds = []
-    return dict(statements=kinds, metrics=[] if kinds else quoted or metrics,
+    return dict(statements=kinds, metrics=[] if kinds else list(dict.fromkeys([*quoted,*metrics])),
                 periods=dates, scope=scope, annual_only="annual report" in q)
 
 

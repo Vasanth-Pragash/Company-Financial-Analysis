@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Vasanth Pragash
-"""Run from the project folder with python -m unittest -v test_rag_v3."""
+"""Run from the project folder with python -m unittest -v test.test_rag_v3."""
 import tempfile
 import unittest
 from decimal import Decimal

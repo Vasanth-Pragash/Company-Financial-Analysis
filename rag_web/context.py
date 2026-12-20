@@ -3,6 +3,7 @@ import json
 import re
 
 from rag_v3.lookup import requested
+from rag_v3.metrics import discover_metrics
 from rag_v3.query_plan import TYPES, catalog, contains, query_periods
 from rag_v3.search import client
 
@@ -51,7 +52,7 @@ def preserves_explicit(question, rewrite, registry):
                  or re.search(r"\b(?:excel|xlsx)\b",rewrite,re.I)))
 
 
-def simple_followup(question, history, registry):
+def simple_followup(question, history, registry, db=None):
     """Handle unambiguous chart/export and date-only follow-ups without an LLM."""
     previous = next((m["standalone"] for m in reversed(history)
                      if m["role"] == "assistant" and m["status"] == "complete"
@@ -66,8 +67,19 @@ def simple_followup(question, history, registry):
     # Only inherit scope when the follow-up is exactly a reporting-period change.
     dates = query_periods(question)
     remainder = re.sub(r"\b(?:what about|how about|and|in|for|to|through)\b|\b(?:FY|Q[1-4]|H[12])|\d+|[\s?.,'\-/]", "", question, flags=re.I)
-    old = requested(previous)
     companies = explicit_companies(previous,registry)
+    old = requested(previous,discover_metrics(previous,db,companies) if db else ())
+    new = requested(question,discover_metrics(question,db,companies) if db else ())
+    old_dates = query_periods(previous)
+    if (old["metrics"] and companies and not explicit_companies(question,registry) and not dates
+            and set(new["metrics"])<=set(old["metrics"]) and not new["statements"]):
+        metrics = ", ".join(new["metrics"] or old["metrics"])
+        dates_text = " for "+", ".join(old_dates) if old_dates else ""
+        if re.search(r"\b(?:rank|ranking)\b.*\b(?:banks|companies|peers)\b",question,re.I):
+            group = "all indexed banks" if re.search(r"\bbanks\b",question,re.I) else "all indexed companies" if re.search(r"\b(?:all|companies)\b",question,re.I) else ", ".join(sorted(companies))
+            return f"{question.rstrip('?.')} by {metrics} for {group}{dates_text}."
+        if re.search(r"\b(?:why|drivers?|affect(?:s|ed|ing)?|caus(?:e|es|ed|ing)|factors?|reasons?)\b",question,re.I) and re.search(r"\b(?:the bank|the company|it|its|that|those|them|their|changes)\b",question,re.I):
+            return f"{question.rstrip('?.')} Analyze {metrics} for {', '.join(sorted(companies))}{dates_text}."
     if dates and not remainder and companies and (old["metrics"] or old["statements"]):
         requested_items = old["metrics"] + [item.replace("_"," ") for item in old["statements"]]
         scope = (old["scope"] + " ") if old["scope"] else ""
@@ -83,7 +95,7 @@ def resolve_question(question, history, *, db, model, llm=True, api=None, contex
     if not history:
         return question, ""
     registry = catalog(db)
-    simple = simple_followup(question,history,registry)
+    simple = simple_followup(question,history,registry,db)
     if simple:
         return simple, ""
     if llm:

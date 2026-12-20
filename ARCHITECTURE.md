@@ -116,6 +116,7 @@ flowchart TD
 - Simple charts may yield defensible native evidence when their printed values and label/legend associations are explicit. Ambiguous chart geometry alone is not treated as an exact reported number.
 - Scanned pages use available CPU OCR (Tesseract or the Windows OCR helper) where applicable. Nothing is automatically downloaded for OCR.
 - Unresolved regions are sent to the first available configured visual model. Dense crops are split at real content boundaries where possible, preserving relevant headers/legends.
+- Dated numeric tables are checked by `table_validation.py` for missing period/row/unit relationships, not merely the presence of extracted numbers. Current rules recheck cached coordinates first. Only unresolved eligible tables join the visual queue; compatible old checkpoints are reused until explicitly refreshed (query-time recovery addresses existing gaps).
 - The visual model is asked for concise literal transcription and delimited observations. Large or dense regions receive a larger output allowance rather than requiring an indefinitely long page response. Usable partial lines, unfinished raw responses and diagnostics remain available for review.
 - A chunk gets a first attempt and at most one retry. After two unsuccessful calls, the rest of that page uses static recovery, not repeated model calls. A confirmed service outage similarly routes remaining work to static recovery. A model inventory failure can stop the model-enabled run before processing begins.
 - Contradicted associations or unsupported visual numeric claims are not promoted to dependable structured facts. Numeric overlap is diagnostic, not independent validation.
@@ -163,6 +164,8 @@ Current partial vector coverage can improve auto-mode matches while lexical retr
 
 `mode="search"` disables query embeddings. `mode="full"` reads the selected indexed document pages. `mode="vision"` explicitly renders original selected PDF/PowerPoint pages in memory for a suitable visual model. Ordinary retrieval uses persisted evidence. It does not regenerate visual embeddings or rerun extraction corpus-wide for every query.
 
+For unresolved structured metric cells, `metric_recovery.py` and `query_visual_recovery.py` scan cached whole-file text and revisit a few likely original PDF tables using native word coordinates or real grid borders. If gaps remain, auto mode can group targeted original-page vision requests across metrics, by default up to three requests per question. Model-located cells must independently match original text or an unambiguous source row/header/column association before reconciliation. Incompatible or image-only unverified claims remain review-only. The interactive request budget does not cap ingestion coverage.
+
 ### 4. Read, answer and cite
 
 `reader.py` fits evidence into the query context through bounded batches. Default notebook query context is 16,384 tokens; direct/map/combine responses have separate output budgets. `overflow="batch"` retains a multi-batch reading route; the alternate overflow policy raises on excessive context rather than silently clipping it. Research groups targeted subquestions, obtains cited subanswers and optionally synthesizes when there is sufficient context. Detailed subanswers remain available instead of relying only on a short final synthesis.
@@ -199,7 +202,7 @@ All Python modules listed below are shipped as part of V3, including optional pa
 | `rag_v3/lookup.py`, `comparison.py`, `statement_query.py`, `checks.py` | Structured financial lookup, peer ranks, statement recovery and consistency checks |
 | `rag_v3/excel.py`, `template.py` | Financial export and valuation workbook evidence bridge |
 
-The fictional offline example is `demo.py`; optional live model testing is `check_ollama_v3.py`. Regression modules are `test_rag_v3.py`, `test_semantic_v3.py`, `test_selective_v3.py` and `test_query_v3.py`. The notebook and package must run from the same checkout/environment; restarting the kernel after source upgrades prevents stale imported functions.
+The fictional offline example is `demo.py`; optional live model testing is `check_ollama_v3.py`. Automated regression modules are grouped in `test/`; run them from the repository root with `python -m unittest discover -s test -t . -v`. The notebook and package must run from the same checkout/environment; restarting the kernel after source upgrades prevents stale imported functions.
 
 ## Operational choices
 

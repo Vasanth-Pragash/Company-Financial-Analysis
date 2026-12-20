@@ -122,7 +122,7 @@ class RecoveryTests(unittest.TestCase):
                 {"done_reason":"length","message":{"content":"{"}},
                 {"message":{"content":json.dumps({"claims":[{"page_id":target["page_id"],"quote":quote}]})}},
             ]
-            result = answer_question(question,db=self.db,llm=True,show_retrieval=False,on_data=frames.append)
+            result = answer_question(question,db=self.db,llm=True,show_retrieval=False,on_data=frames.append,audit=True)
         self.assertEqual(len(frames),1)
         self.assertIn("3.99%",result)
         self.assertIn(quote,result)

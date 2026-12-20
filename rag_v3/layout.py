@@ -70,25 +70,55 @@ def statement_title(text):
     return ""
 
 
+def expanded_header_cells(rows, i, fiscal_end):
+    """Split a merged PDF date run only when repeated numeric column geometry
+    independently identifies exactly the same number of left-to-right columns.
+    A run such as 'Q4-2025 Q3-2026 Q4-2026' is not one fiscal period.
+    """
+    output = []
+    for cell in rows[i]:
+        tokens = cell.text.split()
+        if len(tokens)<2 or not all(period(token, fiscal_end=fiscal_end) for token in tokens):
+            output.append(cell)
+            continue
+        anchors = []
+        for row in rows[i+1:i+7]:
+            inside = sorted(c.center for c in row if cell.left <= c.center <= cell.right and number(c.text) is not None)
+            if len(inside)==len(tokens):
+                anchors.append(inside)
+        if len(anchors)<2:
+            output.append(cell)
+            continue
+        centers = [sum(group)/len(group) for group in zip(*anchors)]
+        spacing = min((b-a for a,b in zip(centers,centers[1:])),default=0)
+        if spacing<=0 or any(abs(center-x)>spacing*.18 for row in anchors for center,x in zip(centers,row)):
+            output.append(cell)
+            continue
+        output.extend(Cell(x-spacing*.25,x+spacing*.25,token) for x,token in zip(centers,tokens))
+    return output
+
+
 def header(rows, i, fiscal_end):
     """Pair date columns with the closest parent heading, e.g. Quarter vs H1."""
     above = rows[max(0, i-3):i]
     groups = []
     for row in reversed(above):
-        groups = [c for c in row if re.fullmatch(rf"(?:{DURATION}|[QH][1-4]-?)", c.text, re.I)]
+        groups = [c for c in row if re.fullmatch(rf"(?:{DURATION}|[QH][1-4])-?", c.text, re.I)]
         if groups:
             break
     columns = []
-    for cell in rows[i]:
+    for cell in expanded_header_cells(rows,i,fiscal_end):
         group = min(groups, key=lambda g: abs(g.center - cell.center), default=None)
         parent = group.text if group else ""
         name = cell.text
         # Some slides stack "Q2-" directly over "2026".
-        if re.fullmatch(r"[QH][1-4]-?", parent, re.I) and re.fullmatch(r"\d{4}", name):
+        if re.fullmatch(r"(?:Q[1-4]|H[12]|9M)-?", parent, re.I) and re.fullmatch(r"\d{4}", name):
             name = parent.rstrip("-") + " " + name
         # A transcription may combine the parent and child on one line.
         combined = re.match(rf"^({DURATION})\s+(.+)", name, re.I)
-        if combined:
+        # An explicit fiscal shorthand such as '9M FY2026' is already a
+        # complete period. Splitting off 9M would silently turn it into FY2026.
+        if combined and not (period(name, fiscal_end=fiscal_end) or "").startswith(("Q", "H", "9M")):
             parent, name = combined.groups()
         key = period(name, parent, fiscal_end)
         if key:
@@ -137,7 +167,7 @@ def column_units(rows, i, columns, stop):
 def cell_units(caption, column_unit, label, raw):
     """Explicit row units override a repeated table header (EPS is not %)."""
     own, factor = units("",label,raw)
-    if factor is not None and (own in {"%","bps","count"} or "per share" in own):
+    if factor is not None and (own in {"%","bps","count","multiple","days"} or "per share" in own):
         return own,factor,"row"
     if column_unit:
         # A currency disagreement must not combine a currency and scale from
@@ -211,8 +241,6 @@ def extract(rows, fiscal_end=3, title=""):
     kind = statement_title(title)
     for text in lines[:10]:
         kind = kind or statement_title(text)
-    head = " ".join(lines[:10]).lower()
-    scope = next((s for s in ("consolidated", "standalone") if s in head), "")
     starts = []
     for i, row in enumerate(rows):
         if not any(re.search(r"\d{2}", c.text) for c in row):
@@ -223,6 +251,10 @@ def extract(rows, fiscal_end=3, title=""):
             starts.append((i, cols))
 
     for index, (i, columns) in enumerate(starts):
+        # Scope comes from the table heading, never another metric's row label.
+        head = " ".join([title,*lines[max(0,i-4):i+1]]).lower()
+        scopes = set(re.findall(r"\b(?:standalone|consolidated)\b",head))
+        scope = next(iter(scopes)) if len(scopes)==1 else ""
         stop = starts[index+1][0] if index+1 < len(starts) else len(rows)
         if i > 16 and kind:
             continue
@@ -274,6 +306,8 @@ def extract(rows, fiscal_end=3, title=""):
                 pending = ""
             label = " ".join(filter(None, (pending, label))) or "[Unlabelled subtotal]"
             pending = ""
+            own_scope = re.match(r"^(standalone|consolidated)\b",label,re.I)
+            row_scope = own_scope[1].lower() if own_scope else scope
             for j, (col, key, heading) in enumerate(columns):
                 unit, factor, unit_source = cell_units(caption,headers[j],label,raw[j])
                 value = values[j]
@@ -289,7 +323,7 @@ def extract(rows, fiscal_end=3, title=""):
                     issues.append("no label")
                 # Never scale a missing or ambiguous figure.
                 base = value * factor if value is not None and factor and "duplicate period" not in issues else None
-                yield dict(statement=kind, scope=scope, section=section, label=label,
+                yield dict(statement=kind, scope=row_scope, section=section, label=label,
                            header_line=i+1, unit_source=unit_source,
                            note=note, line=k+1, column=j+1, heading=heading, period=key,
                            raw=raw[j], reported=str(value) if value is not None else None,

@@ -26,7 +26,8 @@ STORE = web.AppKey("store",ChatStore)
 def public_message(message):
     payload = message["payload"]
     return {**{key:message[key] for key in ("id","seq","role","content","status","progress","created","standalone")},
-            "html":markdown_html(message["content"]) if message["role"]=="assistant" else "",
+            "html":markdown_html(message["content"],payload.get("sources",[])) if message["role"]=="assistant" else "",
+            "audit_html":markdown_html(payload.get("audit",""),payload.get("sources",[])),
             "charts":payload.get("charts",[]),"sources":[{key:source[key] for key in ("company","file","location","preview")} for source in payload.get("sources",[])],
             "visual_request":payload.get("visual_request",False),"download":payload.get("download",False)}
 
@@ -287,6 +288,8 @@ def main():
     parser.add_argument("--fallback-full-files",type=int,default=DEFAULT_SETTINGS["fallback_full_files"],
                         help="Number of top-ranked full documents per unresolved metric to scan (default: 1).")
     parser.add_argument("--fallback-full-scan",action="store_true",help="Let the local model read all text in those documents if targeted recovery fails; slower.")
+    parser.add_argument("--fallback-vision-pages",type=int,default=3,
+                        help="Maximum original-page vision calls per unresolved question (default: 3; 0 disables).")
     parser.add_argument("--db",type=Path,default=DATABASE,help="Path to an existing financial index.")
     parser.add_argument("--data-dir",type=Path,default=ROOT/"web_data",help="Private chat and download directory.")
     parser.add_argument("--no-llm",action="store_true",help="Use deterministic planning/retrieval only.")
@@ -294,7 +297,8 @@ def main():
     logging.basicConfig(level=logging.INFO)
     defaults = {"model":args.model,"vision_model":args.vision_model,"embed_model":args.embedding_model,"vector_backend":args.vector_backend,
                 "context":args.context,"top_files":args.top_files,"top_k":args.top_k,"llm":not args.no_llm,
-                "fallback_full_files":args.fallback_full_files,"fallback_full_scan":args.fallback_full_scan}
+                "fallback_full_files":args.fallback_full_files,"fallback_full_scan":args.fallback_full_scan,
+                "fallback_vision_pages":args.fallback_vision_pages}
     web.run_app(make_app(db=args.db,data_dir=args.data_dir,defaults=defaults),host="127.0.0.1",port=args.port)
 
 

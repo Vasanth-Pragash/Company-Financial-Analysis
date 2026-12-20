@@ -30,7 +30,7 @@ def number(raw, *, pairs=False):
     s = clean(raw).lower()
     if s == "nil":
         return Decimal(0)
-    s = re.sub(r"\s*(%|bps?|basis points?)$", "", s).strip()
+    s = re.sub(r"\s*(%|bps?|basis points?|times|x|days)$", "", s).strip()
     negative = s.startswith("(") and s.endswith(")")
     if negative:
         s = s[1:-1].strip()
@@ -81,6 +81,8 @@ def is_caption(text):
         return False
     if re.fullmatch(r"percent(?:age)?", text, re.I):
         return True
+    if re.fullmatch(r"\(?\s*(?:%|bps?|basis points?|times|multiple[s]?|x|days|count)\s*\)?",text,re.I):
+        return True
     if currencies(text) or re.search(r"\b000['’]?s?\b", text, re.I):
         return True
     # Do not treat a standalone 'Cr' (credit) or 'Mn' inside prose as a scale.
@@ -96,6 +98,16 @@ def units(caption, label, raw):
         return "bps", Decimal("0.0001")
     if "%" in row or re.search(r"\bpercent(?:age)?\b", row, re.I):
         return "%", Decimal("0.01")
+    # A ratio is not necessarily a percent. Only explicit printed multiples,
+    # counts or day units establish a dimension for otherwise custom metrics.
+    if re.search(r"(?:\(\s*(?:x|times|multiple[s]?)\s*\)|\d\s*(?:x|times)\s*$)", row,re.I):
+        return "multiple", Decimal(1)
+    if re.search(r"\bdays\b",label,re.I) or re.search(r"\d\s*days\s*$",raw,re.I):
+        return "days",Decimal(1)
+    if re.fullmatch(r"\(?\s*(?:x|times|multiple[s]?)\s*\)?",caption,re.I):
+        return "multiple",Decimal(1)
+    if re.fullmatch(r"\(?\s*(?:days|count)\s*\)?",caption,re.I):
+        return caption.strip("() ").lower(),Decimal(1)
     candidates = currencies(row) or currencies(caption)
     if len(candidates) > 1:
         return "unknown", None

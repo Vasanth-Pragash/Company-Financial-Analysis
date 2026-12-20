@@ -117,8 +117,10 @@ context, 10 files and 8 pages per retrieval shot). Customize with, for example:
 
 ```powershell
 .\.venv\Scripts\python.exe query_web.py --context 16384 --top-files 10 --top-k 8
-# Optional: expose Vision research mode only if this model is already installed.
+# Optional: choose an installed vision model instead of automatic gap recovery.
 .\.venv\Scripts\python.exe query_web.py --vision-model qwen2.5-vl:7b
+# Disable interactive image recovery, or raise its default three-page budget.
+.\.venv\Scripts\python.exe query_web.py --fallback-vision-pages 0
 # Optional: exhaustive text-model fallback across the top two full documents per missing cell.
 .\.venv\Scripts\python.exe query_web.py --fallback-full-files 2 --fallback-full-scan
 # Alternative port, or deterministic-only session for inspection:
@@ -136,7 +138,7 @@ isolation, a shared job service and appropriate secured storage.
 Run the offline web regression tests using:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest test_web_v3 -v
+.\.venv\Scripts\python.exe -m unittest test.test_web_v3 -v
 ```
 
 **After changing the source code or pulling an update, restart the notebook kernel and rerun the setup cell.** Python modules already loaded in a long-lived kernel do not automatically expose newly added functions. The query notebook prints its interpreter and `rag_v3` package path to make this easy to diagnose.
@@ -204,6 +206,8 @@ The notebook runs native extraction and selective enrichment for the selected co
 
 There are no visual-page, region-count, file, corpus-call or elapsed-time content quotas in the selective strategy. Dense regions are split where practical; a chunk gets at most two visual attempts before static page recovery. Usable partial readings and raw response audits are retained. Offline OCR uses installed Tesseract or Windows OCR when available, with no automatic OCR downloads. If static recovery cannot read a visual, the page remains flagged. Runtime depends on corpus size, document complexity, GPU/model speed and embedding workload; there is no guaranteed completion time.
 
+Selective routing also checks dated numeric tables for duplicate periods, unassociated printed units, and incomplete row coverage. Cached coordinates are rechecked with the current parser first; a table whose relationships are already resolved does not need vision. A table flagged by validation is eligible even when its PDF text is selectable. Unchanged pages with compatible prior routing checkpoints are reused so adding reports does not automatically refresh the whole corpus; a targeted `refresh_enrichment=True` revisits selected pages with the new policy.
+
 For entirely offline ingestion, set `use_ollama = False` in the notebook. This disables model vision and embeddings while retaining native extraction and available CPU/OCR recovery. No GPU is needed for deterministic lookup and offline keyword retrieval.
 
 Python equivalents:
@@ -260,6 +264,24 @@ The planner resolves the indexed company catalog, metric aliases, fiscal ranges,
 
 Peer comparisons use `Decimal` values and rank each metric/period independently. NPA percentages are distinct from NPA amounts; flow/quarter/annual figures, currencies and scopes must be comparable. Missing, conflicting and review-only values are not ranked, while incomplete peer groups and unconfirmed scope produce provisional ranks. Source citations use physical PDF page positions (which may differ from printed page numbers), slide or sheet locations. Do not interpret a valid citation label as independent verification of every generated claim.
 
+#### Company-independent metrics and custom ratios
+
+The engine recognizes common definitions from [`rag_v3/metric_definitions.json`](rag_v3/metric_definitions.json) and discovers additional exact multi-word financial/operating labels from the existing indexed native facts. A registry entry is not required to retrieve a reported metric. If the name is ambiguous or not automatically recognized, quote the precise report label or supply `metrics=[...]` in Python. The registry stores aliases, unit dimensions, duration versus snapshot semantics and an optional ranking preference. It is not a whitelist, and registering additional labels does not require re-ingestion.
+
+Unlike numerical sorting, a preference is not universal: a high liquidity ratio, low leverage, or low expenditure may be desirable in one context and undesirable in another. Metrics with no established direction are displayed without an assumed best/worst rank. Explicit user directions supersede the defaults. For example (assuming the names and source figures are indexed):
+
+```python
+answer_question("Rank ALPHA and BETA by scrap rate Q2 FY26, lower is better")
+answer_question('Rank ALPHA and BETA by "scrap rate" Q2 FY26',
+                metric_overrides={"scrap rate": {"direction": "lower", "unit_kind": "percent"}})
+answer_question('Rank "operating efficiency" defined as "operating profit" divided by "revenue" '
+                'for ALPHA and BETA Q2 FY26, higher is better')
+```
+
+Custom division formulas can also be registered in JSON using `"formula": {"numerator": "operating profit", "denominator": "revenue"}` with a percentage, multiple or ratio unit. They use independently reconciled inputs with compatible units, periods, scope and adjustment basis; zero denominators, mismatched and missing inputs are withheld. There is no implicit annualization, unrestricted formula evaluation, nested formula support, or direct custom-ratio workbook export. Restart the app after editing the registry. Configured preferences are analytical conventions rather than investment recommendations.
+
+For driver questions, for example "What could be affecting ICICI Bank's NIM in Q1-Q4 FY26?", the structured table supplies the numerical backbone and separate cited source research explains management-reported drivers versus analytical hypotheses. Follow-up questions can inherit company, metric and dates from the last completed chat. The default answer is concise; source passages, unverified candidates and retrieval diagnostics are available under the web answer's detailed evidence section, or via `audit=True` in Python.
+
 ### 5. Inspect evidence and export
 
 ```python
@@ -297,14 +319,14 @@ After an unchanged source corpus receives query-code updates, restart the notebo
 
 Query V3 now reparses relevant cached native table layouts in memory when legacy cells have missing units, ambiguous periods or lack adjustment metadata. No existing index, source document, or embedding is overwritten. This handles stacked date/unit headings, quarterly versus cumulative nine-month/full-year values, and printed footnote qualifiers. Normal incremental ingestion recognizes the immediately previous compatible native-layout revision when the original layouts are complete and other revisions and source identity are unchanged. Unknown revisions, changed source files or `force=True` still trigger native rebuilding.
 
-For each remaining metric gap, the query retrieves pages independently, scans the original indexed text of the highest-ranked full document by default, and (in auto mode with local generation enabled) asks the local model to locate verbatim source passages. Only source-matched, independently verified metric, period, unit, scope and value associations enter the reconciled numerical table and chart. Unverified image or ambiguous quote candidates are shown separately for review. The model does not impute missing reported data. Full-file text-model reading is an opt-in because it may be substantially slower.
+For each remaining metric gap, the query retrieves pages independently, scans the original indexed text of the highest-ranked full document by default, and checks likely original PDF tables using word coordinates and explicit grid borders. In auto mode it can ask the local text model for source quotations, then group unresolved image requests by original page. The first supported installed vision model is selected automatically. Image-located cells must be independently verified against original PDF text or measured row/column coordinates. Only verified metric, period, unit, scope and value associations enter the reconciled numerical table and chart; unverifiable readings remain audit-only. The model does not impute missing reported data. Full-file text-model reading is an opt-in because it may be substantially slower.
 
 ```python
 answer_question("Compare NIM for KVB Q1-Q4 FY26", fallback_full_files=2,
                 fallback_full_scan=True, fallback_vision_model="qwen2.5-vl:7b")
 ```
 
-`fallback_full_files=0` disables expansion beyond retrieved pages. `fallback_full_scan=True` sends all text in the selected documents to the model in context-bounded batches only if targeted recovery has not recovered the requested value. A configured vision model can inspect selected original PDF/slide pages, prioritizing visual or low-text pages; visual-only readings require review rather than being used as audited numerical inputs. Restart the GUI or notebook kernel to load changes; previous saved chat answers remain unchanged.
+`fallback_full_files=0` disables expansion beyond retrieved pages. `fallback_full_scan=True` sends all text in the selected documents to the model in context-bounded batches only if targeted recovery has not recovered the requested value. `fallback_vision_pages=3` bounds interactive image requests per question (not ingestion); set it to zero to disable or increase it for wider research. Each image request has a 60-second Ollama timeout. Set `fallback_vision_model=None` or `"off"` to disable automatic image fallback, or supply an existing vision model tag. Raster-only or otherwise unverified readings require review. Restart the GUI or notebook kernel to load changes; previous saved chat answers remain unchanged.
 
 ## Repository layout
 
@@ -316,14 +338,14 @@ answer_question("Compare NIM for KVB Q1-Q4 FY26", fallback_full_files=2,
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Implementation and design reference |
 | [`demo.py`](demo.py) | Offline fictional-data example |
 | [`check_ollama_v3.py`](check_ollama_v3.py) | Optional real local-model diagnostics |
-| `test_rag_v3.py`, `test_semantic_v3.py`, `test_selective_v3.py`, `test_query_v3.py`, `test_web_v3.py`, `test_recovery_v3.py` | Regression tests |
+| [`test/`](test/) | Regression tests for ingestion, retrieval, metrics, source recovery, vision and the web interface |
 | [`requirements-v3.txt`](requirements-v3.txt) | Python dependencies |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CITATION.cff`](CITATION.cff), [`LICENSE`](LICENSE) | Contribution, attribution and license information |
 
 ## Testing
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_rag_v3 test_semantic_v3 test_selective_v3 test_query_v3 test_web_v3 test_recovery_v3
+.\.venv\Scripts\python.exe -m unittest discover -s test -t . -v
 ```
 
 Regression checks exercise deterministic extraction, unit and period handling, source provenance, Excel output, selective visual/OCR routing and recovery, index revisions, query planning, partial-vector fallback and peer comparisons. Tests that require specific local real reports or an existing index can be skipped if those fixtures are absent. Simulated model responses test control flow, not actual LLM accuracy. Use the live-model diagnostic and independently check selected source pages on your hardware.

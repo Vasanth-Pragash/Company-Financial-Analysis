@@ -1,0 +1,596 @@
+{
+  "nim": {
+    "aliases": [
+      "net interest margin",
+      "net interest margins"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "nii": {
+    "aliases": [
+      "net interest income"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "roe": {
+    "aliases": [
+      "return on equity",
+      "standalone return on equity",
+      "consolidated return on equity",
+      "return on average equity"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "roa": {
+    "aliases": [
+      "return on assets",
+      "return on asset",
+      "return on average assets"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "eps": {
+    "aliases": [
+      "earnings per share",
+      "basic earnings per share",
+      "diluted earnings per share"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "net profit": {
+    "aliases": [
+      "pat",
+      "profit after tax",
+      "profit for the year",
+      "profit for the period"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "capital": {
+    "aliases": [
+      "share capital",
+      "paid up capital"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "cost of funds": {
+    "aliases": [
+      "cost of fund"
+    ],
+    "unit_kind": "percent",
+    "direction": "lower",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "cost of deposits": {
+    "aliases": [
+      "cost of deposit"
+    ],
+    "unit_kind": "percent",
+    "direction": "lower",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "gnpa": {
+    "aliases": [
+      "gross npa",
+      "gross npa ratio",
+      "gnpa ratio",
+      "gross non performing assets",
+      "gross non performing asset ratio",
+      "gross non performing assets ratio"
+    ],
+    "unit_kind": "percent",
+    "direction": "lower",
+    "period_kind": "snapshot",
+    "sector": "banking",
+    "allow_amount": true
+  },
+  "nnpa": {
+    "aliases": [
+      "net npa",
+      "net npa ratio",
+      "nnpa ratio",
+      "net non performing assets",
+      "net non performing asset ratio",
+      "net non performing assets ratio"
+    ],
+    "unit_kind": "percent",
+    "direction": "lower",
+    "period_kind": "snapshot",
+    "sector": "banking",
+    "allow_amount": true
+  },
+  "crar": {
+    "aliases": [
+      "capital adequacy ratio",
+      "car"
+    ],
+    "unit_kind": "percent",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "pcr": {
+    "aliases": [
+      "provision coverage ratio"
+    ],
+    "unit_kind": "percent",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "rwa": {
+    "aliases": [
+      "risk weighted assets"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "operating profit": {
+    "aliases": [
+      "ppop"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "deposits": {
+    "aliases": [
+      "total deposits"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "advances": {
+    "aliases": [
+      "total advances",
+      "credit"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "interest earned": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "other income": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "total income": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "operating expenses": {
+    "aliases": [
+      "opex"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "yield on advances": {
+    "aliases": [],
+    "unit_kind": "percent",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "borrowings": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "investments": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "fixed assets": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "revenue": {
+    "aliases": [
+      "sales",
+      "net sales",
+      "income from operations",
+      "topline"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "ebitda": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "dividend paid": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "net income": {
+    "aliases": [],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "pbt": {
+    "aliases": [
+      "profit before tax"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "npm": {
+    "aliases": [
+      "net profit margin"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "casa": {
+    "aliases": [
+      "casa ratio",
+      "current account savings account"
+    ],
+    "unit_kind": "percent",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "lcr": {
+    "aliases": [
+      "liquidity coverage ratio"
+    ],
+    "unit_kind": "percent",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "cet1": {
+    "aliases": [
+      "common equity tier 1"
+    ],
+    "unit_kind": "percent",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "fcf": {
+    "aliases": [
+      "free cash flow"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "gross margin": {
+    "aliases": [
+      "gross profit margin"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "operating margin": {
+    "aliases": [
+      "ebit margin"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "ebitda margin": {
+    "aliases": [],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "cash flow from operations": {
+    "aliases": [
+      "operating cash flow",
+      "cash from operating activities",
+      "cfo"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "capex": {
+    "aliases": [
+      "capital expenditure",
+      "purchase of fixed assets"
+    ],
+    "unit_kind": "currency",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "cost to income": {
+    "aliases": [
+      "cost to income ratio",
+      "cost income ratio"
+    ],
+    "unit_kind": "percent",
+    "direction": "lower",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "roic": {
+    "aliases": [
+      "return on invested capital"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "roce": {
+    "aliases": [
+      "return on capital employed"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "interest coverage": {
+    "aliases": [
+      "interest coverage ratio"
+    ],
+    "unit_kind": "ratio",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "debt to equity": {
+    "aliases": [
+      "debt equity ratio",
+      "debt to equity ratio"
+    ],
+    "unit_kind": "ratio",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "current ratio": {
+    "aliases": [],
+    "unit_kind": "ratio",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "quick ratio": {
+    "aliases": [
+      "acid test ratio"
+    ],
+    "unit_kind": "ratio",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "inventory turnover": {
+    "aliases": [
+      "inventory turnover ratio"
+    ],
+    "unit_kind": "ratio",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "asset turnover": {
+    "aliases": [
+      "asset turnover ratio"
+    ],
+    "unit_kind": "ratio",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "inventory days": {
+    "aliases": [
+      "days inventory outstanding",
+      "days of inventory",
+      "dio"
+    ],
+    "unit_kind": "days",
+    "direction": "lower",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "receivable days": {
+    "aliases": [
+      "days sales outstanding",
+      "receivables days",
+      "dso"
+    ],
+    "unit_kind": "days",
+    "direction": "lower",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "payable days": {
+    "aliases": [
+      "days payable outstanding",
+      "payables days",
+      "dpo"
+    ],
+    "unit_kind": "days",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "cash conversion cycle": {
+    "aliases": [
+      "ccc"
+    ],
+    "unit_kind": "days",
+    "direction": "lower",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "capacity utilization": {
+    "aliases": [
+      "capacity utilisation"
+    ],
+    "unit_kind": "percent",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "revenue growth": {
+    "aliases": [
+      "sales growth"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "any"
+  },
+  "pe": {
+    "aliases": [
+      "price to earnings",
+      "price earnings ratio",
+      "p e ratio",
+      "p e"
+    ],
+    "unit_kind": "multiple",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "pb": {
+    "aliases": [
+      "price to book",
+      "price book ratio",
+      "p b ratio",
+      "p b"
+    ],
+    "unit_kind": "multiple",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "ev to ebitda": {
+    "aliases": [
+      "ev ebitda",
+      "enterprise value to ebitda"
+    ],
+    "unit_kind": "multiple",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  },
+  "credit cost": {
+    "aliases": [
+      "credit cost ratio"
+    ],
+    "unit_kind": "percent",
+    "direction": "lower",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "loan to deposit": {
+    "aliases": [
+      "loan to deposit ratio",
+      "credit deposit ratio",
+      "cd ratio"
+    ],
+    "unit_kind": "ratio",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "banking"
+  },
+  "yield on assets": {
+    "aliases": [
+      "yield on earning assets",
+      "yield on interest earning assets"
+    ],
+    "unit_kind": "percent",
+    "direction": "none",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "net interest spread": {
+    "aliases": [
+      "interest spread"
+    ],
+    "unit_kind": "percent",
+    "direction": "higher",
+    "period_kind": "duration",
+    "sector": "banking"
+  },
+  "debt to ebitda": {
+    "aliases": [
+      "debt ebitda ratio"
+    ],
+    "unit_kind": "ratio",
+    "direction": "none",
+    "period_kind": "snapshot",
+    "sector": "any"
+  }
+}

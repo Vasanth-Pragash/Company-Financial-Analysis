@@ -7,7 +7,7 @@ from math import log
 
 import numpy as np
 
-from .comparison import actual_period
+from .comparison import actual_period, rule_for
 from .lookup import ALIASES, metric_name
 from .layout import statement_title
 from .query_plan import file_type, query_periods, period_sort
@@ -21,25 +21,28 @@ class RetrievalTask:
     question: str
     metric: str = ""
     period: str = ""
+    unit_kind: str = "auto"
 
 
 def tasks_for(plan, missing=None):
     """Every company/metric/period gets its own retrieval budget, not one global top-k."""
     if missing is not None:
         return [RetrievalTask(r.company, f"Find reported {r.metric} for {r.period}; verify exact metric, scope and period.",
-                              r.metric.lower(), r.period) for r in missing.itertuples()]
+                              r.metric.lower(), r.period,rule_for(plan,r.metric).unit_kind) for r in missing.itertuples()]
     tasks = []
     for company in plan.companies:
         for metric in plan.metrics or [""]:
             for p in plan.periods or [""]:
                 if metric:
                     terms = " ".join((metric, *ALIASES.get(metric, ())))
-                    tasks.append(RetrievalTask(company, f"Reported {terms} {p} {plan.scope or ''}", metric, p))
+                    tasks.append(RetrievalTask(company, f"Reported {terms} {p} {plan.scope or ''}", metric, p,rule_for(plan,metric).unit_kind))
                 elif plan.statements:
                     for s in plan.statements:
                         tasks.append(RetrievalTask(company, s.replace("_", " ") + " " + p, "", p))
         if plan.narrative or not plan.metrics and not plan.statements:
-            tasks.extend(RetrievalTask(company, q) for q in plan.sub_questions)
+            # Preserve the original analysis question even if model-generated
+            # subquestions focus too narrowly on retrieving metric values.
+            tasks.extend(RetrievalTask(company, q) for q in dict.fromkeys([plan.question,*plan.sub_questions]))
     return list(dict.fromkeys(tasks))
 
 
@@ -95,7 +98,7 @@ class Retriever:
             if metric_name(fact["label"]) != task.metric:
                 continue
             points = 8
-            if task.period and actual_period(fact, task.period, page["fiscal_end"]):
+            if task.period and actual_period(fact, task.period, page["fiscal_end"],rule_for(self.plan,task.metric)):
                 points += 30
             if fact.get("status") == "parsed" and fact.get("base") is not None:
                 points += 8
