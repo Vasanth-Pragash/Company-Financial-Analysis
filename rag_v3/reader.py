@@ -122,7 +122,7 @@ def read_evidence(question, docs, *, mode="search", model=None, context=16384,
     limits = [int(v) for k, v in info.items() if k.endswith(".context_length")]
     if limits and context > max(limits):
         raise ValueError(f"{model} supports up to {max(limits)} tokens. Reduce context.")
-    budget = context - 3072 - len((SYSTEM + question).encode())
+    budget = context - 3072 - len((SYSTEM + question + task_suffix).encode())
     if budget < 4096:
         raise ValueError("Increase context or shorten the question.")
 

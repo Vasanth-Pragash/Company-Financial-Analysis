@@ -73,7 +73,12 @@ def recover_split_date_ratios(docs, data, metrics):
 
 def actual_period(row, wanted, fiscal_end):
     actual = row["period"] or ""
-    if matches(actual, wanted, fiscal_end):
+    if actual == wanted:
+        return True
+    # A naked closing date does not identify the duration of a flow or
+    # average ratio. Only snapshot measures can use a fiscal closing date.
+    snapshots = {"gnpa","nnpa","deposits","advances","borrowings","investments","fixed assets","capital","rwa","crar","cet1","casa","lcr","pcr"}
+    if matches(actual,wanted,fiscal_end) and (metric_name(row["label"]) in snapshots or row.get("statement")=="balance_sheet"):
         return True
     # Point-in-time asset quality can be compared at quarter-end. A Q4 flow or
     # ratio must not be substituted for a FY figure, or vice versa.
@@ -108,7 +113,7 @@ def comparison_periods(plan, rows, fiscal_ends):
     if plan.periods:
         return plan.periods
     observed = {r["period"] for r in rows if r["period"] and period_sort(r["period"])
-                and re.fullmatch(r"(?:(?:Q[1-4]|H[12]) )?FY\d{4}",r["period"])}
+                and re.fullmatch(r"(?:(?:Q[1-4]|H[12]|9M) )?FY\d{4}",r["period"])}
     # A point-in-time NPA ratio is a quarter-end observation even when the
     # source gives only its calendar date. This is not valid for NIM or ROE.
     if set(plan.metrics) <= {"gnpa","nnpa"}:
@@ -159,18 +164,40 @@ def comparison_periods(plan, rows, fiscal_ends):
     return common or observations[:1]
 
 
-def compare(plan, data, fiscal_ends):
+def text_field(row, key, default=""):
+    value = row.get(key,default)
+    return default if pd.isna(value) or not value else str(value)
+
+
+def base_unit(unit):
+    """Scale is already reflected in base, but per-share units are distinct."""
+    if "per share" in unit:
+        return unit
+    return unit.split()[0] if unit else ""
+
+
+def requested_basis(question):
+    if re.search(r"\bunadjusted\b|\bincluding (?:the )?(?:one[- ]offs?|exceptional items)",question,re.I):
+        return "unadjusted"
+    if re.search(r"\badjusted\b|\bexcluding (?:the )?(?:one[- ]offs?|exceptional items)",question,re.I):
+        return "adjusted"
+    return ""
+
+
+def compare(plan, data, fiscal_ends, requested_periods=None):
     rows = data.to_dict("records") if not data.empty else []
-    periods = comparison_periods(plan, rows, fiscal_ends)
+    periods = requested_periods or comparison_periods(plan, rows, fiscal_ends)
+    basis_request = requested_basis(plan.question)
     result = []
     for p, metric, company in product(periods, plan.metrics, plan.companies):
         ratio = metric in RATIOS and not (metric in {"gnpa", "nnpa"} and re.search(r"\b(?:npa|gnpa|nnpa)\s+(?:amount|balance|quantum)\b", plan.question, re.I))
         candidates = [r for r in rows if r["company"] == company and metric_name(r["label"]) == metric
                       and actual_period(r, p, fiscal_ends[company])
                       and r.get("kind", "actual") in {"actual", "historical"}
-                      and (not ratio or r["unit"] in {"%", "bps"})
                       and (not plan.scope or r["scope"] == plan.scope)]
         parsed = [r for r in candidates if not pd.isna(r["base"]) and
+                  (not ratio or r["unit"] in {"%", "bps"}) and
+                  (not basis_request or text_field(r,"basis")==basis_request) and
                   (not ratio or metric not in {"gnpa","nnpa"} or 0 <= r["base"] <= 1)]
         # Report independent scope explicitly; prefer standalone for banks when
         # both scopes are present, without pretending unspecified is standalone.
@@ -178,26 +205,33 @@ def compare(plan, data, fiscal_ends):
             parsed = [r for r in parsed if r["scope"] == "standalone"]
         elif not plan.scope and any(r["scope"] == "consolidated" for r in parsed):
             parsed = [r for r in parsed if r["scope"] == "consolidated"]
-        values = {(r["base"], "%" if ratio else str(r["unit"]).split()[0]) for r in parsed}
+        values = {(r["base"], "%" if ratio else base_unit(str(r["unit"]))) for r in parsed}
         # Different restatements and definitions are not averaged or selected by value.
         status = "missing"
         value = None
         selected = None
         if len(values) == 1:
-            selected = sorted(parsed, key=lambda r: (r["period"] != p, r["source"], r["page"]))[0]
+            selected = sorted(parsed, key=lambda r: (r["period"] != p, not bool(text_field(r,"qualification")),
+                                                  r["source"], r["page"]))[0]
             value = selected["base"]
             status = selected["status"] if selected["status"].startswith("source text verified") else "parsed; check source"
+            if text_field(selected,"recovery_source")=="cached layout":
+                status = "source layout recovered; check source"
         elif parsed:
             status = "conflicting parsed values; not ranked"
         elif candidates:
-            status = "review only; not ranked"
+            status = "review only; requested unit, scope, basis or period not verified; not ranked"
         # Retain all differing source candidates, not just a preferred value.
-        evidence = list(dict.fromkeys(f"{r['raw']} {r['unit']} ({r['scope'] or 'scope not stated'}; {r['status']}) {citation(r)}"
+        evidence = list(dict.fromkeys(f"{r['raw']} {r['unit']} ({r['scope'] or 'scope not stated'}; {r['status']}; "
+                                      f"{text_field(r,'basis','unspecified')}{'; '+text_field(r,'qualification') if text_field(r,'qualification') else ''}) {citation(r)}"
                                       for r in (parsed if parsed else candidates)))
         result.append(dict(company=company, metric=metric.upper(), period=p,
                            value=display_value(selected, ratio) if selected else None,
-                           base=value, unit=("%" if ratio else selected["unit"].split()[0]) if selected else "",
+                           base=value, unit=("%" if ratio else base_unit(selected["unit"])) if selected else "",
                            scope=selected["scope"] or "unspecified" if selected else "",
+                           basis=text_field(selected,"basis","unspecified") if selected else "",
+                           qualification=text_field(selected,"qualification") if selected else "",
+                           source_quote=text_field(selected,"source_quote") if selected else "",
                            status=status, rank=None, source=citation(selected) if selected else "",
                            candidates="; ".join(evidence)))
     frame = pd.DataFrame(result)
@@ -209,6 +243,10 @@ def compare(plan, data, fiscal_ends):
         if "standalone" in scopes and "consolidated" in scopes:
             frame.loc[valid.index, "status"] += "; incompatible scope, no rank"
             continue
+        bases = set(valid.basis)
+        if {"adjusted","unadjusted"} <= bases:
+            frame.loc[valid.index,"status"] += "; incompatible adjustment basis, no rank"
+            continue
         ascending = group.metric.iloc[0].lower() in LOWER_BETTER
         for idx, row in valid.iterrows():
             # Competition ranking: ties share rank and the next rank is skipped.
@@ -216,6 +254,8 @@ def compare(plan, data, fiscal_ends):
             frame.at[idx, "rank"] = rank
             if "unspecified" in scopes:
                 frame.at[idx, "status"] += "; provisional rank (scope unconfirmed)"
+            if "unspecified" in bases and len(bases)>1:
+                frame.at[idx,"status"] += "; provisional rank (adjustment basis unconfirmed)"
             if len(valid) < len(group):
                 frame.at[idx, "status"] += "; partial peer coverage"
     frame.attrs["periods"] = periods
@@ -228,10 +268,16 @@ def comparison_markdown(frame, plan):
     lines = ["### Reported metric comparison", "Companies: " + ", ".join(plan.companies),
              "Higher NIM/ROE/ROA and lower NPA ratios rank better. Each metric/period is ranked separately; no arbitrary overall weighting. "
              "Ranks use parsed historical figures only. Scope-unconfirmed and incomplete rankings are provisional.", "",
-             "| Period | Metric | Company | Value | Rank | Scope | Status | Source |",
-             "|---|---|---|---:|---:|---|---|---|"]
+             "| Period | Metric | Company | Value | Rank | Scope | Basis / qualification | Status | Source |",
+             "|---|---|---|---:|---:|---|---|---|---|"]
     for row in frame.itertuples():
-        lines.append("| " + " | ".join(map(cell, (row.period,row.metric,row.company,row.value,row.rank,row.scope,row.status,row.source))) + " |")
+        basis = "; ".join(filter(None,(row.basis,row.qualification)))
+        lines.append("| " + " | ".join(map(cell, (row.period,row.metric,row.company,row.value,row.rank,row.scope,basis,row.status,row.source))) + " |")
+    verified = frame[frame.base.notna() & frame.source_quote.ne("")]
+    if not verified.empty:
+        lines.extend(["", "### Source passages used to verify recovered values"])
+        for row in verified.itertuples():
+            lines.append(f"- {row.company}, {row.metric}, {row.period}: {row.source_quote} {row.source}")
     unresolved = frame[frame.base.isna() & frame.candidates.ne("")]
     if not unresolved.empty:
         lines.extend(["", "### Candidates requiring original-page review (not ranked)"])

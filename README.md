@@ -63,7 +63,7 @@ For Jupyter, optionally install the notebook application into the same environme
 
 Alternatively, open the notebooks in PyCharm or VS Code and select `.venv\Scripts\python.exe` as their interpreter/kernel. On macOS or Linux use `.venv/bin/python` in place of the Windows executable.
 
-## Query V3 web workspace
+## Company Financial Analysis web workspace (Query V3)
 
 Run the browser-based chat interface from the repository root (the existing
 financial index is reused; no re-ingestion is necessary):
@@ -82,6 +82,19 @@ local model to resolve its context.
 
 - Start, reopen, search, rename or delete conversations. Complete messages are
   recorded in `web_data/conversations.sqlite`, separate from the financial index.
+- Use **Export chats** to save all conversations and their associated charts,
+  citations and generated Excel workbooks in a portable ZIP backup. The
+  conversation menu also offers **Export this conversation**. Chat storage is
+  not guaranteed: keep periodic backups in a safe location.
+- **Import chats** restores a versioned ZIP backup as new conversations with
+  original messages, timestamps and context. Existing conversations are never
+  overwritten; repeatedly importing a backup creates additional copies. Pending
+  or running answers are saved as interrupted history, not automatically rerun.
+  Backups contain private chat data, not original financial documents, SQLite
+  financial evidence or embeddings. Previews require the same indexed source
+  edition on the destination system. Only import trusted backups. Each archive
+  may be up to 128 MiB (256 MiB expanded); larger histories can be exported one
+  conversation at a time.
 - Follow-up questions use recent conversation turns and relevant older turns;
   the resolved standalone question is visible under the answer when changed.
   The numeric answer is retrieved independently from source evidence, not copied
@@ -106,6 +119,8 @@ context, 10 files and 8 pages per retrieval shot). Customize with, for example:
 .\.venv\Scripts\python.exe query_web.py --context 16384 --top-files 10 --top-k 8
 # Optional: expose Vision research mode only if this model is already installed.
 .\.venv\Scripts\python.exe query_web.py --vision-model qwen2.5-vl:7b
+# Optional: exhaustive text-model fallback across the top two full documents per missing cell.
+.\.venv\Scripts\python.exe query_web.py --fallback-full-files 2 --fallback-full-scan
 # Alternative port, or deterministic-only session for inspection:
 .\.venv\Scripts\python.exe query_web.py --port 8766 --no-llm
 ```
@@ -234,8 +249,8 @@ The planner resolves the indexed company catalog, metric aliases, fiscal ranges,
 
 | Query mode | Behavior |
 | --- | --- |
-| `auto` (default) | Use structured extraction or deterministic comparison when sufficient; otherwise use focused source retrieval and optional local generation. Current vectors are used where available, with keyword/direct-evidence fallback. |
-| `data` | Structured table or comparison DataFrame only; missing or unresolved values are exposed. |
+| `auto` (default) | Use structured extraction or deterministic comparison when sufficient; otherwise reconcile missing metric cells with focused retrieval, original source text and optional local generation. Current vectors are used where available, with keyword/direct-evidence fallback. |
+| `data` | Structured table or comparison DataFrame only; deterministic source recovery is allowed, missing or unresolved values are exposed. |
 | `search` | BM25, metadata and direct source evidence, without query embeddings. |
 | `hybrid` | Hybrid keyword/metadata/direct and vector retrieval; requires matching current vectors for the selected pages. |
 | `full` | Read selected full indexed document pages, subject to context batching. |
@@ -278,6 +293,19 @@ Normal reruns skip unchanged files and cached current-policy page reads. Changed
 
 After an unchanged source corpus receives query-code updates, restart the notebook kernel; no re-ingestion is normally needed. For missing/stale vectors, run `embed(...)` from cached evidence. If an embedding model revision is incompatible, archive the derived `.chroma` directory before rebuilding or choose a distinct model tag. Old vector revisions can occupy disk even when excluded from retrieval. The optional `sqlite` vector backend requires `backend="sqlite"` on embedding and `vector_backend="sqlite"` on query.
 
+### Missing metric recovery (existing indexes)
+
+Query V3 now reparses relevant cached native table layouts in memory when legacy cells have missing units, ambiguous periods or lack adjustment metadata. No existing index, source document, or embedding is overwritten. This handles stacked date/unit headings, quarterly versus cumulative nine-month/full-year values, and printed footnote qualifiers. Normal incremental ingestion recognizes the immediately previous compatible native-layout revision when the original layouts are complete and other revisions and source identity are unchanged. Unknown revisions, changed source files or `force=True` still trigger native rebuilding.
+
+For each remaining metric gap, the query retrieves pages independently, scans the original indexed text of the highest-ranked full document by default, and (in auto mode with local generation enabled) asks the local model to locate verbatim source passages. Only source-matched, independently verified metric, period, unit, scope and value associations enter the reconciled numerical table and chart. Unverified image or ambiguous quote candidates are shown separately for review. The model does not impute missing reported data. Full-file text-model reading is an opt-in because it may be substantially slower.
+
+```python
+answer_question("Compare NIM for KVB Q1-Q4 FY26", fallback_full_files=2,
+                fallback_full_scan=True, fallback_vision_model="qwen2.5-vl:7b")
+```
+
+`fallback_full_files=0` disables expansion beyond retrieved pages. `fallback_full_scan=True` sends all text in the selected documents to the model in context-bounded batches only if targeted recovery has not recovered the requested value. A configured vision model can inspect selected original PDF/slide pages, prioritizing visual or low-text pages; visual-only readings require review rather than being used as audited numerical inputs. Restart the GUI or notebook kernel to load changes; previous saved chat answers remain unchanged.
+
 ## Repository layout
 
 | File or folder | Purpose |
@@ -288,14 +316,14 @@ After an unchanged source corpus receives query-code updates, restart the notebo
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Implementation and design reference |
 | [`demo.py`](demo.py) | Offline fictional-data example |
 | [`check_ollama_v3.py`](check_ollama_v3.py) | Optional real local-model diagnostics |
-| `test_rag_v3.py`, `test_semantic_v3.py`, `test_selective_v3.py`, `test_query_v3.py`, `test_web_v3.py` | Regression tests |
+| `test_rag_v3.py`, `test_semantic_v3.py`, `test_selective_v3.py`, `test_query_v3.py`, `test_web_v3.py`, `test_recovery_v3.py` | Regression tests |
 | [`requirements-v3.txt`](requirements-v3.txt) | Python dependencies |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CITATION.cff`](CITATION.cff), [`LICENSE`](LICENSE) | Contribution, attribution and license information |
 
 ## Testing
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_rag_v3 test_semantic_v3 test_selective_v3 test_query_v3 test_web_v3
+.\.venv\Scripts\python.exe -m unittest -v test_rag_v3 test_semantic_v3 test_selective_v3 test_query_v3 test_web_v3 test_recovery_v3
 ```
 
 Regression checks exercise deterministic extraction, unit and period handling, source provenance, Excel output, selective visual/OCR routing and recovery, index revisions, query planning, partial-vector fallback and peer comparisons. Tests that require specific local real reports or an existing index can be skipped if those fixtures are absent. Simulated model responses test control flow, not actual LLM accuracy. Use the live-model diagnostic and independently check selected source pages on your hardware.

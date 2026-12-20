@@ -3,8 +3,8 @@
 import re
 from typing import NamedTuple
 
-from .amounts import MISSING, PAIRS, clean, is_caption, number, units
-from .periods import period
+from .amounts import MISSING, PAIRS, clean, currencies, is_caption, number, units
+from .periods import DURATION, period
 
 
 class Cell(NamedTuple):
@@ -75,8 +75,7 @@ def header(rows, i, fiscal_end):
     above = rows[max(0, i-3):i]
     groups = []
     for row in reversed(above):
-        groups = [c for c in row if re.fullmatch(
-            r"quarter(?:ly| ended)?|half[- ]year(?:ly| ended)?|(?:three|six) months(?: ended)?|year ended|[QH][1-4]-?", c.text, re.I)]
+        groups = [c for c in row if re.fullmatch(rf"(?:{DURATION}|[QH][1-4]-?)", c.text, re.I)]
         if groups:
             break
     columns = []
@@ -88,7 +87,7 @@ def header(rows, i, fiscal_end):
         if re.fullmatch(r"[QH][1-4]-?", parent, re.I) and re.fullmatch(r"\d{4}", name):
             name = parent.rstrip("-") + " " + name
         # A transcription may combine the parent and child on one line.
-        combined = re.match(r"^(quarter(?:ly)?|half[- ]year)\s+(.+)", name, re.I)
+        combined = re.match(rf"^({DURATION})\s+(.+)", name, re.I)
         if combined:
             parent, name = combined.groups()
         key = period(name, parent, fiscal_end)
@@ -100,6 +99,91 @@ def header(rows, i, fiscal_end):
             if c.right < columns[0][0].left and re.fullmatch(r"FY\s*\d{2,4}", c.text, re.I):
                 columns.insert(0, (c, period(c.text), c.text))
     return columns
+
+
+def unit_heading(text):
+    """Recognize explicit isolated units, not arbitrary metric descriptions."""
+    text = text.strip().strip("()").strip()
+    if re.fullmatch(r"%|percent(?:age)?",text,re.I):
+        return "%"
+    if re.fullmatch(r"bps?|basis points?",text,re.I):
+        return "bps"
+    if len(text.split()) <= 6 and is_caption(text) and units(text,"","")[1] is not None:
+        return text
+    return ""
+
+
+def column_units(rows, i, columns, stop):
+    """Map isolated units in header rows by x position; do not read value rows."""
+    positions = [c.center for c,_,_ in columns]
+    spacing = min((b-a for a,b in zip(positions,positions[1:])),default=100)
+    candidates = [[] for _ in columns]
+    below = []
+    for row in rows[i+1:min(i+4,stop)]:
+        if not row or any(not unit_heading(c.text) for c in row):
+            break
+        below.append(row)
+    for row in [*rows[max(0,i-3):i],*below]:
+        for cell in row:
+            unit = unit_heading(cell.text)
+            if not unit:
+                continue
+            j = min(range(len(positions)),key=lambda k:abs(positions[k]-cell.center))
+            if abs(positions[j]-cell.center) < spacing*.44:
+                candidates[j].append(unit)
+    return [values[0] if len(set(values))==1 else "" for values in candidates]
+
+
+def cell_units(caption, column_unit, label, raw):
+    """Explicit row units override a repeated table header (EPS is not %)."""
+    own, factor = units("",label,raw)
+    if factor is not None and (own in {"%","bps","count"} or "per share" in own):
+        return own,factor,"row"
+    if column_unit:
+        # A currency disagreement must not combine a currency and scale from
+        # different columns. A row with an explicit compatible unit can inherit.
+        row_currencies, column_currencies = currencies(label+" "+raw), currencies(column_unit)
+        if row_currencies and column_currencies and row_currencies != column_currencies:
+            return "unknown",None,"unresolved"
+        if column_unit=="bps" and factor is None:
+            return "bps",number("0.0001"),"column header"
+        unit, multiplier = units(column_unit,label,raw)
+        if multiplier is not None:
+            return unit,multiplier,"column header"
+    unit,multiplier = units(caption,label,raw)
+    return unit,multiplier,"rules" if multiplier is not None else "unresolved"
+
+
+def qualification(text):
+    """Interpret explicit disclosure language, not a metric name or an amount."""
+    adjusted = bool(re.search(r"\b(?:excluding|exclude[sd]?|adjusted for|adjusted|normalised|normalized|underlying)\b",text,re.I))
+    unadjusted = bool(re.search(r"\b(?:including|inclusive of|unadjusted|before adjustment)\b",text,re.I))
+    if adjusted and not unadjusted:
+        return "adjusted"
+    if unadjusted and not adjusted:
+        return "unadjusted"
+    return "unspecified"
+
+
+MARKERS = r"[*#~^\u2020\u2021]+"
+
+
+def table_footnotes(rows):
+    notes = {}
+    for row in rows:
+        text = line_text(row).strip()
+        match = re.match(rf"^({MARKERS}(?:/{MARKERS})*)\s*(\S.*)$",text)
+        if match and re.search(r"[a-zA-Z]",match[2]):
+            for marker in re.findall(r"\*+|[#~^\u2020\u2021]",match[1]):
+                notes.setdefault(marker,[]).append(match[2])
+    return notes
+
+
+def row_qualification(raw, label, notes):
+    # Match exact markers: '*' and '**' may identify distinct adjustments.
+    markers = re.findall(r"\*+|[#~^\u2020\u2021]",raw+" "+label)
+    text = "; ".join(dict.fromkeys(note for marker in markers for note in notes.get(marker,[])))
+    return qualification(text+" "+label),text
 
 
 def assign(row, columns, note_x):
@@ -147,8 +231,11 @@ def extract(rows, fiscal_end=3, title=""):
         note_x = next((c.center for row in reversed(prior) for c in row
                        if re.fullmatch(r"(?:schedule|notes?)(?: (?:no|ref)\.?)?", c.text, re.I)), None)
         # Bind scale only to this table's caption, not to nearby narrative.
-        captions = [c.text for row in prior for c in row if is_caption(c.text)]
+        captions = [unit_heading(c.text) or c.text for row in prior for c in row if (is_caption(c.text) or unit_heading(c.text))
+                    and (len(row)==1 or c.center < columns[0][0].left)]
         caption = " ".join(dict.fromkeys(captions))
+        headers = column_units(rows,i,columns,stop)
+        footnotes = table_footnotes(rows[i+1:stop])
         # Only bounded amount cells contribute evidence for the convention.
         examples = 0
         for row in rows[i+1:stop]:
@@ -160,6 +247,8 @@ def extract(rows, fiscal_end=3, title=""):
         pairs = examples >= 2
         section = pending = ""
         for k in range(i+1, stop):
+            if re.match(rf"^\s*{MARKERS}",lines[k]):
+                continue
             if re.match(r"the schedules|as per our|the above cash|for and on behalf|significant accounting policies|notes on accounts", lines[k], re.I):
                 break
             label, note, fields = assign(rows[k], columns, note_x)
@@ -168,7 +257,8 @@ def extract(rows, fiscal_end=3, title=""):
             # A statement can explicitly report dashes in every period.
             placeholders = kind and label and all(s and s.lower() in MISSING for s in raw)
             if not placeholders and not any(v is not None for v in values):
-                if kind and label and not any(raw):
+                if (kind or (k+1<stop and not any(raw) and label and
+                             all(number(line_text(f)) is not None for f in assign(rows[k+1],columns,note_x)[2]))) and label and not any(raw):
                     if label.isupper() or re.match(
                         r"(?:[ABC] )?cash flow from|adjustments for|capital (?:&|and) liabilities|"
                         r"assets$|sources of funds|application of funds|fair value change account|current assets$", label, re.I
@@ -177,7 +267,7 @@ def extract(rows, fiscal_end=3, title=""):
                     elif not note:
                         pending = label
                 continue
-            if not kind and (not label or not re.search("[a-zA-Z]", label)):
+            if not kind and (not (label or pending) or not re.search("[a-zA-Z]", label or pending)):
                 continue
             if re.match(r"^\d+\s+\D", label):
                 label = re.sub(r"^\d+\s+", "", label)
@@ -185,8 +275,9 @@ def extract(rows, fiscal_end=3, title=""):
             label = " ".join(filter(None, (pending, label))) or "[Unlabelled subtotal]"
             pending = ""
             for j, (col, key, heading) in enumerate(columns):
-                unit, factor = units(caption, label, raw[j])
+                unit, factor, unit_source = cell_units(caption,headers[j],label,raw[j])
                 value = values[j]
+                basis, footnote = row_qualification(raw[j],label,footnotes)
                 issues = []
                 if sum(c[1] == key for c in columns) > 1:
                     issues.append("duplicate period")
@@ -199,9 +290,10 @@ def extract(rows, fiscal_end=3, title=""):
                 # Never scale a missing or ambiguous figure.
                 base = value * factor if value is not None and factor and "duplicate period" not in issues else None
                 yield dict(statement=kind, scope=scope, section=section, label=label,
-                           header_line=i+1, unit_source="rules" if factor else "unresolved",
+                           header_line=i+1, unit_source=unit_source,
                            note=note, line=k+1, column=j+1, heading=heading, period=key,
                            raw=raw[j], reported=str(value) if value is not None else None,
+                           basis=basis, qualification=footnote,
                            caption=caption, unit=unit, multiplier=str(factor) if factor else None,
                            base=str(base) if base is not None else None,
                            status=", ".join(issues) or "parsed")

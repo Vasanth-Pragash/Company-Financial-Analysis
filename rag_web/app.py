@@ -9,6 +9,7 @@ from aiohttp import web
 
 from rag_v3.query_plan import catalog
 from rag_v3.store import ROOT, DATABASE
+from .backup import BackupError, MAX_ARCHIVE_BYTES, make_backup, restore_backup
 from .presentation import markdown_html, source_image
 from .storage import ChatStore
 from .worker import DEFAULT_SETTINGS, run_job
@@ -220,6 +221,37 @@ async def download(request):
     return web.FileResponse(path,headers={"Content-Disposition":'attachment; filename="Financials.xlsx"'})
 
 
+async def export_chats(request):
+    chat_id = request.match_info.get("chat_id")
+    try:
+        content = await asyncio.to_thread(make_backup,request.app[STORE],request.app[DATA_DIR],chat_id)
+    except LookupError as error:
+        raise web.HTTPNotFound(text=str(error))
+    except BackupError as error:
+        raise web.HTTPRequestEntityTooLarge(max_size=MAX_ARCHIVE_BYTES,actual_size=MAX_ARCHIVE_BYTES+1,text=str(error))
+    from datetime import datetime, timezone
+    date = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+    name = f"Company-Financial-Analysis-{'chat' if chat_id else 'chats'}-{date}.zip"
+    return web.Response(body=content,content_type="application/zip",
+                        headers={"Content-Disposition":f'attachment; filename="{name}"'})
+
+
+async def import_chats(request):
+    # Only this endpoint accepts a large binary upload. Question and rename
+    # requests retain their existing small request-body limits.
+    if request.content_type != "application/zip":
+        raise web.HTTPUnsupportedMediaType(text="Upload a Company Financial Analysis ZIP backup.")
+    if request.content_length is not None and request.content_length > MAX_ARCHIVE_BYTES:
+        raise web.HTTPRequestEntityTooLarge(max_size=MAX_ARCHIVE_BYTES,actual_size=request.content_length,
+                                             text="Backup exceeds the 128 MiB archive limit.")
+    body = await request.clone(client_max_size=MAX_ARCHIVE_BYTES+1).read()
+    try:
+        result = await asyncio.to_thread(restore_backup,request.app[STORE],request.app[DATA_DIR],request.app[DB],body)
+    except BackupError as error:
+        raise web.HTTPBadRequest(text=str(error))
+    return web.json_response(result,status=201)
+
+
 def make_app(*, db=DATABASE, data_dir=ROOT/"web_data", defaults=None, worker=True):
     app = web.Application(middlewares=[local_security],client_max_size=64*1024)
     app[DB],app[DATA_DIR] = Path(db),Path(data_dir)
@@ -228,6 +260,8 @@ def make_app(*, db=DATABASE, data_dir=ROOT/"web_data", defaults=None, worker=Tru
     app.add_routes([
         web.get("/",index),web.get("/api/info",info),web.get("/api/chats",chats),
         web.post("/api/chats",create_chat),web.get("/api/chats/{chat_id}/messages",messages),
+        web.get("/api/backups/export",export_chats),web.post("/api/backups/import",import_chats),
+        web.get("/api/chats/{chat_id}/export",export_chats),
         web.post("/api/chats/{chat_id}/messages",add_message),
         web.patch("/api/chats/{chat_id}",rename_chat),web.delete("/api/chats/{chat_id}",delete_chat),
         web.get("/api/messages/{message_id}",message),
@@ -250,13 +284,17 @@ def main():
     parser.add_argument("--context",type=int,default=DEFAULT_SETTINGS["context"])
     parser.add_argument("--top-files",type=int,default=DEFAULT_SETTINGS["top_files"])
     parser.add_argument("--top-k",type=int,default=DEFAULT_SETTINGS["top_k"])
+    parser.add_argument("--fallback-full-files",type=int,default=DEFAULT_SETTINGS["fallback_full_files"],
+                        help="Number of top-ranked full documents per unresolved metric to scan (default: 1).")
+    parser.add_argument("--fallback-full-scan",action="store_true",help="Let the local model read all text in those documents if targeted recovery fails; slower.")
     parser.add_argument("--db",type=Path,default=DATABASE,help="Path to an existing financial index.")
     parser.add_argument("--data-dir",type=Path,default=ROOT/"web_data",help="Private chat and download directory.")
     parser.add_argument("--no-llm",action="store_true",help="Use deterministic planning/retrieval only.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     defaults = {"model":args.model,"vision_model":args.vision_model,"embed_model":args.embedding_model,"vector_backend":args.vector_backend,
-                "context":args.context,"top_files":args.top_files,"top_k":args.top_k,"llm":not args.no_llm}
+                "context":args.context,"top_files":args.top_files,"top_k":args.top_k,"llm":not args.no_llm,
+                "fallback_full_files":args.fallback_full_files,"fallback_full_scan":args.fallback_full_scan}
     web.run_app(make_app(db=args.db,data_dir=args.data_dir,defaults=defaults),host="127.0.0.1",port=args.port)
 
 

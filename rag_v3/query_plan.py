@@ -106,11 +106,11 @@ def query_periods(question):
 
 
 def period_sort(value, fiscal_end=3):
-    match = re.fullmatch(r"(?:(Q[1-4]|H[12]) )?FY(\d{4})", value)
+    match = re.fullmatch(r"(?:(Q[1-4]|H[12]|9M) )?FY(\d{4})", value)
     if match:
         part, y = match.groups()
         # Fiscal year ending March 2026: Q1 ends June 2025, not March 2026.
-        offset = int(part[1])*3 if part and part[0]=='Q' else int(part[1])*6 if part else 12
+        offset = int(part[1])*3 if part and part[0]=='Q' else int(part[1])*6 if part and part[0]=='H' else 9 if part=='9M' else 12
         return (int(y)-1)*12 + fiscal_end + offset
     match = re.match(r"(\d{4})-(\d{2})", value)
     return int(match[1])*12+int(match[2]) if match else 0

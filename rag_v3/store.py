@@ -60,6 +60,41 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+# The previous native cache contains exactly the same coordinate format as the
+# query-time layout recovery introduced here. Accept only these known parser
+# revisions, not arbitrary outdated extraction versions. Normalize new source
+# hashes for the cross-platform line-ending check. A future parser edit will
+# invalidate this exception automatically until compatibility is re-reviewed.
+_LAYOUT_COMPATIBILITY = (
+    ("amounts", "a191f9f82b23b7a6ad1dfad67ab121f7f1c4a3d00728fb1bad6e66dfb5ee8351",
+     {"cdd6e1ab87e907fc48d62ffbe84a527f0a06d4d7aaf60c71f59b500b23a2b14f", "d1805de8d3423df35e7a372ef6efcb509b01b2b928751e1d68273c0203819078"}),
+    ("periods", "d74c7e6cd188270ab56b578427a0fc614ce1430ce05ff73926c927d31ccff963",
+     {"6d70ab66780c2989431f70924c391c7c20b868ca883cab881dd7305c513138f8", "5a9987002bba2fa394b784d4b7bb84f83cb3a610bbebdcf73cd59495fc6bba63"}),
+    ("layout", "e0236bbb2fa2d870c171e879b2b3f08e6c086036ab27734b592518aa9ef66993",
+     {"1387e4f53a05d3438949ed16e66e1ce7812cfdac8acab6190200b9891934b323", "bb1a966e664f91e35815ed7f82d7a5ea31468da09658f750a38e84774e0d2b02"}),
+)
+
+
+def compatible_layout_cache(con, old, version, unit_model):
+    """Keep original observations and embeddings; corrected facts are query-local."""
+    if not old:
+        return False
+    prior = old["version"]
+    prefix_length = len(_LAYOUT_COMPATIBILITY)*64
+    tail = version[prefix_length:]
+    if not (prior[prefix_length:]==tail or (not unit_model and prior[prefix_length:].startswith(tail+"|"))):
+        return False
+    for i,(module,expected,legacy) in enumerate(_LAYOUT_COMPATIBILITY):
+        if prior[i*64:(i+1)*64] not in legacy:
+            return False
+        content = Path(__file__).with_name(module+".py").read_bytes().replace(b"\r\n",b"\n")
+        if hashlib.sha256(content).hexdigest()!=expected:
+            return False
+    total, cached = con.execute("""SELECT count(*),count(a.layout) FROM pages p
+        LEFT JOIN artifacts a ON p.id=a.page_id WHERE p.file_id=?""",(old["id"],)).fetchone()
+    return total>0 and total==cached
+
+
 def index_file(con, key, path, checksum, version, fiscal_end, unit_model):
     """Commit only after the entire report has been read successfully."""
     from .unit_review import local_model, review_table_units
@@ -140,6 +175,8 @@ def ingest(company="KVB", *, folder=None, db=DATABASE, fiscal_end=3, force=False
             # model for a rules-only file must run the extra pass at least once.
             cached = old and (old["version"] == version or
                               (not unit_model and old["version"].startswith(version + "|")))
+            if not force and not cached:
+                cached = compatible_layout_cache(con,old,version,unit_model)
             if (not force and cached and old["digest"] == checksum
                     and old["fiscal_end"] == fiscal_end and old["path"] == str(path)):
                 results.append((source, "cached"))

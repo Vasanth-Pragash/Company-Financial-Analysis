@@ -112,9 +112,12 @@ def export_excel(path, question=None, *, company="KVB", **filters):
     fields = ["company", "label", "period", "base", "unit", "reported", "multiplier",
               "status", "raw", "heading", "caption", "statement", "scope", "section",
               "source", "location", "line", "column", "note", "unit_source",
-              "kind", "source_quote", "extraction_model"]
+              "kind", "source_quote", "extraction_model", "basis", "qualification"]
+    for field in fields:
+        if field not in data:
+            data[field] = ""
     ws = sheet(book, "Inputs", "Base = reported x multiplier. Review candidates have blank numeric inputs. Parsed does not mean human-audited.",
-               fields, [16, 51, 19, 24, 19, 22, 17, 26, 19, 27, 28, 21, 18, 35, 55, 16, 10, 10, 10, 29, 17, 65, 22])
+               fields, [16, 51, 19, 24, 19, 22, 17, 26, 19, 27, 28, 21, 18, 35, 55, 16, 10, 10, 10, 29, 17, 65, 22, 20, 65])
     for row in data[fields].itertuples(index=False):
         bg = "FFF0D0" if row.status != "parsed" else ("F1F6FA" if ws.max_row % 2 else "FFFFFF")
         write_row(ws, row, fill=bg, height=39)

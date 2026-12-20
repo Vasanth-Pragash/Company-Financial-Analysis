@@ -21,8 +21,9 @@ CURRENCY = {"INR": r"₹|\x60|\b(?:rs|inr|rupees?)\b", "USD": r"\bUSD\b|US\$",
 
 
 def clean(value):
-    return " ".join(str(value).replace("−", "-").split()).rstrip("*†‡^ ").strip()
-
+    text = " ".join(str(value).replace("\u2212", "-").split())
+    # Preserve the raw cell separately; trailing reference symbols are not digits.
+    return text.rstrip("*#+~\u2020\u2021^ ").strip()
 
 def number(raw, *, pairs=False):
     """Return an exact reported number or None. No leading-number guesses."""

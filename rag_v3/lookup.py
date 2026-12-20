@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from .cached_layout import recovered_pages
+from .layout import qualification
 from .periods import matches
 from .store import DATABASE, as_list, digest, pages as read_pages
 
@@ -52,6 +54,11 @@ def normalize(text):
 def metric_name(label):
     name = normalize(label)
     name = re.sub(r" (?:in )?(?:(?:rs|inr|usd) )?(?:crores?|cr|lakhs?|mn|millions?|thousands?|percent|rs|inr|usd|bps)$", "", name)
+    # Preserve adjusted/unadjusted and restated as metadata; only normalize
+    # an explicit basis prefix when the remaining name is a recognized metric.
+    base = re.sub(r"^(?:adjusted|unadjusted|normalized|normalised|restated) ","",name)
+    if any(base==key or base in names for key,names in ALIASES.items()):
+        name = base
     return next((key for key, names in ALIASES.items() if name in names), name)
 
 
@@ -64,7 +71,7 @@ def requested(question):
     kinds = mentioned(STATEMENTS)
     if re.search(r"\b(?:all (?:three|3)|financial) statements?\b", q):
         kinds = list(STATEMENTS)
-    regex = r"\b(?:[QH][1-4]\s*[- ]?\s*(?:FY)?\s*'?\d{2,4}|FY\s*'?\d{2,4}(?:\s*[-/]\s*\d{2,4})?|\d{1,2}[./-]\d{1,2}[./-]\d{4}|20\d{2}\s*[-/]\s*(?:20)?\d{2}|20\d{2})\b"
+    regex = r"\b(?:(?:Q[1-4]|H[12]|9M)\s*[- ]?\s*(?:FY)?\s*'?\d{2,4}|FY\s*'?\d{2,4}(?:\s*[-/]\s*\d{2,4})?|\d{1,2}[./-]\d{1,2}[./-]\d{4}|20\d{2}\s*[-/]\s*(?:20)?\d{2}|20\d{2})\b"
     dates = re.findall(regex, question, re.I)
     scopes = [s for s in ("consolidated", "standalone") if s in q]
     scope = scopes[0] if len(scopes)==1 else None
@@ -139,7 +146,9 @@ def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=
     rows = []
     checked = set()
     coverage = {}
-    for page in (read_pages(company, files=files, pages=pages, db=db) if documents is None else documents):
+    selected = read_pages(company, files=files, pages=pages, db=db) if documents is None else documents
+    for page,records in recovered_pages(selected,db=db,wanted=wanted,kinds=kinds,
+                                         metric_name=metric_name,normalize=normalize,aliases=ALIASES):
         if documents is not None and ((as_list(company) and page["company"] not in as_list(company))
                                       or (as_list(files) and page["source"] not in as_list(files))
                                       or (as_list(pages) and page["page"] not in as_list(pages))):
@@ -152,11 +161,14 @@ def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=
         counts["pages"] += 1
         status = page.get("semantic_status")
         counts["complete" if status == "native" else status if status in {"complete", "failed"} else "pending"] += 1
-        for cell in review_conflicts(json.loads(page["facts"])):
+        for cell in review_conflicts(records):
             cell.setdefault("unit_source", "legacy")
             cell.setdefault("kind", "actual")
             cell.setdefault("source_quote", "")
             cell.setdefault("extraction_model", "")
+            cell.setdefault("basis",qualification(cell.get("label","")))
+            cell.setdefault("qualification","")
+            cell.setdefault("recovery_source","")
             if not include_nonactual and cell["kind"] not in {"actual", "historical"}:
                 continue
             if kinds and cell["statement"] not in kinds:

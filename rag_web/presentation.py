@@ -31,7 +31,7 @@ def cell(value):
 def dataframe_markdown(frame):
     if frame.empty:
         return "No structured values were recovered."
-    fields = ["company","label","metric","period","raw","value","unit","rank","scope","status","source","location"]
+    fields = ["company","label","metric","period","raw","value","unit","rank","scope","basis","qualification","status","source","location","source_quote"]
     fields = [field for field in fields if field in frame]
     if "source" in fields and "location" in fields:
         frame = frame.copy()
@@ -66,6 +66,7 @@ def build_charts(frame):
         return []
     groups = defaultdict(list)
     missing = defaultdict(set)
+    qualifications = defaultdict(set)
     for row in frame.to_dict("records"):
         metric = str(row.get("metric") or metric_name(row.get("label",""))).upper()
         period = str(row["period"])
@@ -79,10 +80,14 @@ def build_charts(frame):
         unit, factor = chart_unit(str(row["unit"]), metric)
         if not unit:
             continue
-        value = float(row["base"]) * factor
+        value = float(row["base"] * factor)
         if math.isfinite(value):
             groups[metric].append((str(row["company"]),period,unit,
                                    str(row.get("scope") or "unspecified"),value))
+            notes = [str(row[k]) for k in ("basis","qualification") if k in row and
+                     pd.notna(row[k]) and row[k] and row[k]!="unspecified"]
+            if notes:
+                qualifications[metric,str(row["company"]),period].add("; ".join(notes))
     charts = []
     for metric, observations in groups.items():
         units = {r[2] for r in observations}
@@ -99,7 +104,7 @@ def build_charts(frame):
         periods = sorted({p for _,p in missing[metric]},key=period_sort)
         companies = sorted({c for c,_ in missing[metric]})
         # Annual and quarterly values are not one continuous series.
-        granularity = {p.split()[0] if p.startswith(("Q","H")) else "date" if "-" in p else "FY" for p in periods}
+        granularity = {p.split()[0] if p.startswith(("Q","H","9M")) else "date" if "-" in p else "FY" for p in periods}
         kinds = {g[0] if g.startswith(("Q","H")) else g for g in granularity}
         if len(kinds) > 1:
             continue
@@ -112,7 +117,8 @@ def build_charts(frame):
                     divisor,unit = threshold,unit+" "+label
                     break
         charts.append({"title":metric,"unit":unit,"periods":periods,
-                       "series":[{"name":company,"values":[actual[company,p]/divisor if (company,p) in actual else None for p in periods]}
+                       "series":[{"name":company,"values":[actual[company,p]/divisor if (company,p) in actual else None for p in periods],
+                                  "notes":["; ".join(sorted(qualifications[metric,company,p])) for p in periods]}
                                  for company in companies],
                        "scope":next(iter(scopes)), "type":"line" if len(periods)>1 else "bar"})
     return charts

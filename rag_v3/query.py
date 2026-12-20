@@ -9,6 +9,7 @@ import pandas as pd
 from .comparison import compare, comparison_markdown, actual_period, recover_split_date_ratios
 from .excel import export_excel
 from .lookup import lookup, metric_name
+from .metric_recovery import recover_missing_metrics
 from .query_plan import plan_question, file_type, period_sort, query_periods
 from .reader import read_evidence, reference, batches, SYSTEM
 from .retrieval import Retriever, tasks_for, local_reranker
@@ -118,7 +119,7 @@ def supported_citations(answer, docs):
     return bool(citations) and citations <= allowed
 
 
-def research(question, retrieved, *, model, context, overflow, progress, vision=False, llm=True):
+def research(question, retrieved, *, model, context, overflow, progress, vision=False, llm=True, resolved=None):
     """Map independent focused retrieval results, then synthesize cited subanswers."""
     selections = retrieved["selections"]
     docs = unique_pages(selections)
@@ -152,16 +153,23 @@ def research(question, retrieved, *, model, context, overflow, progress, vision=
         selected = unique_pages(group)
         subquestions = list(dict.fromkeys(s["task"].question for s in group))
         focused = f"For {company}, address each of these evidence requests separately:\n" + "\n".join(f"- {q}" for q in subquestions)
+        guard = "Return exact source references for every claim. Distinguish review-only readings. Never fill gaps from memory."
+        if resolved is not None:
+            known = resolved[(resolved.company==company)&resolved.base.notna()]
+            facts = "; ".join(f"{r.metric} {r.period}: {r.value} ({r.basis})" for r in known.itertuples())
+            if facts and len(facts)<1800:
+                guard += " The verified structured results are " + facts + ". Do not replace these or confuse durations."
+            guard += " Any gaps in the structured table remain review-only unless independently verified."
         progress(f"Reading {company}: {len(subquestions)} subquestions, {len(selected)} pages")
         try:
             answer = read_evidence(focused,selected,mode="vision" if vision else "search",model=model,
                                    context=context,overflow=overflow,progress=progress,
-                                   task_suffix="Return exact source references for every claim. Distinguish review-only readings. Never fill gaps from memory.")
+                                   task_suffix=guard)
             if not supported_citations(answer,selected):
                 progress(f"{company}: retrying reading with strict citation requirements.")
                 answer = read_evidence(focused,selected,mode="vision" if vision else "search",model=model,
                                        context=context,overflow=overflow,progress=progress,
-                                       task_suffix="Use ONLY exact [company | file | location] labels supplied in Sources. Quote the reported evidence. If none, explicitly state missing evidence.")
+                                       task_suffix=guard+" Use ONLY exact [company | file | location] labels supplied in Sources. Quote the reported evidence. If none, explicitly state missing evidence.")
                 if not supported_citations(answer,selected):
                     answer = "The generated reading did not contain verifiable source citations. No unsupported answer returned; inspect the pages below."
         except Exception as error:
@@ -196,12 +204,15 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
                     overflow="batch", embed_model="nomic-embed-text", vector_backend="chroma",
                     progress=print, llm=True, rerank_model=None, show_retrieval=True,
                     metrics=None, statements=None, periods=None, scope=None, pages=None,
-                    annual_only=False, include_nonactual=False, on_data=None):
+                    annual_only=False, include_nonactual=False, on_data=None,
+                    fallback_full_files=1, fallback_full_scan=False, fallback_vision_model=None):
     """Ask naturally. Explicit filters/modes remain optional backward-compatible overrides."""
     if mode not in {"auto","data","search","hybrid","full","vision"}:
         raise ValueError("Choose auto/data/search/hybrid/full/vision.")
     if overflow not in {"batch","raise"}:
         raise ValueError("Choose overflow=batch or raise.")
+    if not isinstance(fallback_full_files,int) or fallback_full_files<0:
+        raise ValueError("fallback_full_files must be a non-negative integer.")
     if not show_retrieval:
         progress = lambda *args: None
     plan = plan_question(question,company=company,files=files,db=db,metrics=metrics,periods=periods,
@@ -211,7 +222,8 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
     for note in plan.notes: progress(note)
     docs = collect_documents(plan,db)
     relative = bool(re.search(r"\b(?:last|past|most recent)\s+\d+\s+(?:quarters?|(?:fiscal )?years?)\b",question,re.I))
-    comparison = plan.metrics and not plan.statements and (plan.comparison or len(plan.companies)>1 or len(plan.periods)>1 or relative)
+    comparison = plan.metrics and not plan.statements and (plan.comparison or len(plan.companies)>1 or
+        len(plan.periods)>1 or relative or (mode=="auto" and (plan.periods or plan.latest or len(plan.metrics)>1)))
     if comparison:
         plan.comparison = True
     if excel or re.search(r"\b(?:excel|xlsx)\b",question,re.I):
@@ -226,6 +238,10 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
                             statements=plan.statements,metrics=None if plan.statements else plan.metrics,
                             periods=plan.periods,scope=plan.scope,include_nonactual=include_nonactual)
     data = structured(plan,docs,db,include_nonactual) if mode in {"auto","data"} else pd.DataFrame()
+    # A single-period metric query with only withheld/absent values also uses
+    # the reconciliation route. Preserve the direct data API for resolved rows.
+    if mode in {"auto","data"} and plan.metrics and not plan.statements and (data.empty or not data.base.notna().any()):
+        comparison = plan.comparison = True
     options = dict(db=db,mode="auto" if mode in {"auto","data"} else mode,top_files=top_files,top_k=top_k,
                    embed_model=embed_model,vector_backend=vector_backend,progress=progress,rerank_model=rerank_model)
     if comparison and mode in {"auto","data"}:
@@ -233,25 +249,60 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
         # A requested company with no matching source type still receives a missing row.
         fiscal.update({c:3 for c in plan.companies if c not in fiscal})
         result = compare(plan,data,fiscal)
+        if result.attrs["periods"]==["Unresolved period"] and plan.latest:
+            # A filing date is a search target, never proof of a reported value.
+            candidates = {p for doc in docs for p in query_periods(doc["source"])}
+            if re.search(r"\b(?:quarterly|quarter|quarters|qoq)\b",question,re.I):
+                candidates = {p for p in candidates if p.startswith("Q")}
+            elif re.search(r"\b(?:annual|yearly|year|years)\b",question,re.I):
+                candidates = {p for p in candidates if p.startswith("FY")}
+            if candidates:
+                latest = max(candidates,key=lambda p:(period_sort(p),p.startswith("Q"),p))
+                result = compare(plan,data,fiscal,requested_periods=[latest])
+                plan.notes.append(f"Searching {latest}, inferred from filing names; exact source evidence is required.")
+        missing = result[result.base.isna()]
+        gap_retrieval = None
+        if not missing.empty:
+            gap_options = dict(options)
+            if mode=="data" or not llm:
+                gap_options["mode"] = "search"
+            gap_retrieval = retrieval_run(plan,docs,tasks=tasks_for(plan,missing),**gap_options)
+            recovered = recover_missing_metrics(gap_retrieval,docs,model=model,context=context,
+                            llm=llm and mode!="data",progress=progress,full_files=fallback_full_files,
+                            full_scan=fallback_full_scan,vision_model=fallback_vision_model)
+            if not recovered.empty:
+                data = pd.concat([data,recovered],ignore_index=True)
+                result = compare(plan,data,fiscal,requested_periods=result.attrs["periods"])
+                progress(f"Reconciled source evidence: {len(missing)-int(result.base.isna().sum())} additional metric cells.")
         result.attrs["plan"] = plan
-        # Optional UI hook: expose the exact ranked data, not a second lookup.
+        # Tables, numerical ranks and UI charts must all see the final frame.
         if on_data is not None:
             on_data(result)
         if mode=="data": return result
         answer = comparison_markdown(result,plan)
         missing = result[result.base.isna()]
-        if not missing.empty or plan.narrative:
-            jobs = tasks_for(plan,missing)
-            if plan.narrative: jobs = list(dict.fromkeys(jobs + tasks_for(plan)))
+        if plan.narrative:
+            jobs = list(dict.fromkeys(tasks_for(plan,missing)+tasks_for(plan)))
             retrieved = retrieval_run(plan,docs,tasks=jobs,**options)
-            answer += "\n\n### Additional source research (does not change the numerical ranks)\n" + research(
-                question,retrieved,model=model,context=context,overflow=overflow,progress=progress,llm=llm)
+            answer += "\n\n### Additional source research (unverified gaps remain outside numerical results)\n" + research(
+                question,retrieved,model=model,context=context,overflow=overflow,progress=progress,llm=llm,resolved=result)
+        elif not missing.empty and gap_retrieval:
+            # Don't ask a second, unconstrained model to fill a failed numeric
+            # gap in prose. That can contradict the verified table and chart.
+            unresolved = {(r.company,r.metric.lower(),r.period) for r in missing.itertuples()}
+            selections = [s for s in gap_retrieval["selections"]
+                          if (s["task"].company,s["task"].metric,s["task"].period) in unresolved]
+            answer += ("\n\n### Retrieved source pages for unresolved values\n"
+                       "The recovery passes could not independently establish these values. "
+                       "Inspect the original pages; no estimated number was included.\n" + source_list(unique_pages(selections)))
         return "\n".join(plan.notes+[answer])
     if mode=="data" or (mode=="auto" and not plan.narrative and not data.empty and not plan.page_numbers):
         if data.empty:
             raise LookupError("No structured cells found. Use auto for source research, including chart/text evidence.")
         # Don't silently call an incomplete structured lookup a complete answer.
-        fields = ["company","label","period","raw","reported","unit","base","source","location","scope","status"]
+        fields = ["company","label","period","raw","reported","unit","base","source","location","scope","status",
+                  "basis","qualification","source_quote"]
+        fields = [field for field in fields if field in data]
         found_statements = set(data.get("statement",pd.Series(dtype=str)).dropna())
         missing = (set(plan.metrics)-set(data.label.map(metric_name))) | (set(plan.statements)-found_statements) | (set(plan.companies)-set(data.company))
         if missing: progress("Missing structured evidence: " + ", ".join(sorted(missing)))

@@ -1,7 +1,11 @@
 """Offline web regression checks. All source values are fictional and temporary."""
 import asyncio
+import io
+import json
+import os
 import tempfile
 import unittest
+import zipfile
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
@@ -11,6 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from rag_v3.store import ingest
 from rag_web.app import make_app
+from rag_web.backup import BackupError, make_backup, read_backup, restore_backup
 from rag_web.context import resolve_question
 from rag_web.presentation import build_charts, markdown_html, references, source_image
 from rag_web.storage import ChatStore
@@ -101,7 +106,11 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
     async def test_end_to_end_chats_and_followups(self):
         response = await self.client.get("/")
         self.assertEqual(response.status,200)
-        self.assertIn("Query V3",await response.text())
+        page = await response.text()
+        self.assertIn("<title>Company Financial Analysis</title>",page)
+        self.assertIn("Vasanth Pragash",page)
+        self.assertIn("https://github.com/Vasanth-Pragash/Company-Financial-Analysis",page)
+        self.assertIn("Chat and data storage is not guaranteed",page)
         chat = await (await self.client.post("/api/chats")).json()
         first = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26")
         self.assertIn("<table>",first["html"])
@@ -151,6 +160,108 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         await self.client.delete(f"/api/chats/{chat['id']}")
         self.assertFalse(path.exists())
 
+    async def test_backup_round_trip_with_chart_workbook_context_and_existing_chats(self):
+        chat = await (await self.client.post("/api/chats")).json()
+        chart = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26")
+        workbook = await self.send(chat["id"],"Export NIM for ALPHA Q1 FY26 to Excel")
+        original_file = await (await self.client.get(f"/api/messages/{workbook['id']}/download")).read()
+        unrelated = await (await self.client.post("/api/chats")).json()
+        response = await self.client.get(f"/api/chats/{chat['id']}/export")
+        self.assertEqual(response.status,200)
+        self.assertIn(".zip",response.headers["Content-Disposition"])
+        backup = await response.read()
+        manifest, attachments = read_backup(backup)
+        self.assertEqual(len(manifest["chats"]),1)
+        self.assertEqual(len(attachments),1)
+        # Archive import adds copies, never overwrites the existing conversation.
+        response = await self.client.post("/api/backups/import",data=backup,headers={"Content-Type":"application/zip"})
+        self.assertEqual(response.status,201,await response.text())
+        result = await response.json()
+        self.assertEqual((result["chats"],result["messages"],result["workbooks"]),(1,4,1))
+        restored = result["chat_ids"][0]
+        self.assertNotEqual(restored,chat["id"])
+        history = await (await self.client.get(f"/api/chats/{restored}/messages")).json()
+        self.assertEqual(history["messages"][1]["charts"],chart["charts"])
+        self.assertEqual(history["messages"][1]["sources"],chart["sources"])
+        self.assertEqual(history["messages"][1]["standalone"],chart["standalone"])
+        self.assertEqual(history["chat"]["created"],chat["created"])
+        imported_workbook = history["messages"][3]
+        self.assertTrue(imported_workbook["download"])
+        self.assertEqual(await (await self.client.get(f"/api/messages/{imported_workbook['id']}/download")).read(),original_file)
+        self.assertEqual((await self.client.get(f"/api/chats/{unrelated['id']}/messages")).status,200)
+        self.assertEqual((await self.client.get(f"/api/messages/{chart['id']}")).status,200)
+        followup = await self.send(restored,"What about Q2 FY26?")
+        self.assertIn("ALPHA",followup["standalone"])
+        # The most recent question before export was about ALPHA alone.
+        self.assertNotIn("BETA",followup["standalone"])
+        all_backup = await (await self.client.get("/api/backups/export")).read()
+        self.assertEqual(len(read_backup(all_backup)[0]["chats"]),3)
+
+    async def test_import_rejects_invalid_zip_and_cross_origin(self):
+        response = await self.client.post("/api/backups/import",data=b"not a zip",headers={"Content-Type":"application/zip"})
+        self.assertEqual(response.status,400)
+        response = await self.client.post("/api/backups/import",data=b"not a zip",headers={"Content-Type":"application/zip","Origin":"https://untrusted.example"})
+        self.assertEqual(response.status,403)
+        self.assertEqual((await (await self.client.get("/api/chats")).json())["chats"],[])
+
+    async def test_backup_upload_has_own_size_limit(self):
+        source = ChatStore(self.folder/"large_chat.sqlite")
+        chat = source.create()
+        message = source.enqueue(chat["id"],"Long answer",{})
+        source.claim()
+        large_text = os.urandom(120000).hex()
+        source.finish(message,large_text,{})
+        backup = make_backup(source,self.folder)
+        self.assertGreater(len(backup),64*1024)
+        response = await self.client.post("/api/backups/import",data=backup,headers={"Content-Type":"application/zip"})
+        self.assertEqual(response.status,201,await response.text())
+        restored = (await response.json())["chat_ids"][0]
+        history = await (await self.client.get(f"/api/chats/{restored}/messages")).json()
+        self.assertEqual(history["messages"][1]["content"],large_text)
+
+
+class BackupTests(unittest.TestCase):
+    def test_unfinished_jobs_restore_as_history_and_unsafe_members_are_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = ChatStore(root/"original.sqlite")
+            dest = ChatStore(root/"restored.sqlite")
+            chat = source.create()
+            queued = source.enqueue(chat["id"],"Pending question",{"mode":"auto"})
+            backup = make_backup(source,root)
+            restored = restore_backup(dest,root,root/"missing.sqlite",backup)
+            messages = dest.messages(restored["chat_ids"][0])
+            self.assertEqual(messages[-1]["status"],"error")
+            self.assertIn("unfinished",messages[-1]["content"])
+            self.assertIsNone(dest.claim())
+            self.assertEqual(source.message(queued)["status"],"queued")
+            # Reject unknown members and traversal without extracting anything.
+            bad = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(backup)) as original, zipfile.ZipFile(bad,"w") as archive:
+                archive.writestr("manifest.json",original.read("manifest.json"))
+                archive.writestr("../escape.txt","should never be written")
+            with self.assertRaises(BackupError):
+                restore_backup(dest,root,root/"missing.sqlite",bad.getvalue())
+            self.assertEqual(len(dest.list_chats()),1)
+            self.assertFalse((root.parent/"escape.txt").exists())
+
+    def test_invalid_manifest_has_no_partial_restore(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = ChatStore(root/"original.sqlite")
+            dest = ChatStore(root/"restored.sqlite")
+            source.create()
+            last=source.create()
+            source.enqueue(last["id"],"Test",{})
+            manifest,_ = read_backup(make_backup(source,root))
+            next(chat for chat in manifest["chats"] if chat["messages"])["messages"][0]["role"]="assistant"
+            invalid = io.BytesIO()
+            with zipfile.ZipFile(invalid,"w") as archive:
+                archive.writestr("manifest.json",json.dumps(manifest))
+            with self.assertRaises(BackupError):
+                restore_backup(dest,root,root/"missing.sqlite",invalid.getvalue())
+            self.assertEqual(dest.list_chats(),[])
+
 
 class SourcePreviewTests(unittest.TestCase):
     def test_original_pdf_preview_and_digest_guard(self):
@@ -170,6 +281,28 @@ class SourcePreviewTests(unittest.TestCase):
             matches=references(reference(page),db)
             self.assertEqual(len(matches),1)
             self.assertTrue(source_image(db,matches[0]).startswith(b"\x89PNG"))
+            # Restored citations are anchored to the original source digest, not
+            # a page identifier that may have changed in a different index.
+            store = ChatStore(root/"chat.sqlite")
+            chat = store.create()
+            message = store.enqueue(chat["id"],"Read report",{})
+            store.claim()
+            store.finish(message,reference(page),{"sources":matches,"visual_request":True})
+            backup = make_backup(store,root)
+            dest = ChatStore(root/"restored.sqlite")
+            second_db = root/"second.sqlite"
+            other = root/"other"
+            other.mkdir()
+            (other/"Dummy.txt").write_text("An unrelated report")
+            ingest("OTHER",folder=other,db=second_db)
+            ingest("ALPHA",folder=root,db=second_db,files=[source.name])
+            restored = restore_backup(dest,root,second_db,backup)
+            citation = dest.messages(restored["chat_ids"][0])[-1]["payload"]["sources"][0]
+            self.assertNotEqual(citation["page_id"],matches[0]["page_id"])
+            self.assertTrue(source_image(second_db,citation).startswith(b"\x89PNG"))
+            missing = restore_backup(dest,root,root/"missing.sqlite",backup)
+            self.assertEqual(missing["unavailable_previews"],1)
+            self.assertFalse(dest.messages(missing["chat_ids"][0])[-1]["payload"]["sources"][0]["preview"])
             with source.open("ab") as file:
                 file.write(b"changed")
             with self.assertRaises(LookupError):

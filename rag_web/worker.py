@@ -14,6 +14,7 @@ LOG = logging.getLogger(__name__)
 DEFAULT_SETTINGS = {
     "model":"qwen3:14b", "embed_model":"nomic-embed-text", "vector_backend":"chroma",
     "mode":"auto", "context":16384, "top_k":8, "top_files":10, "llm":True,
+    "fallback_full_files":1, "fallback_full_scan":False,
 }
 
 
@@ -45,6 +46,8 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         options = dict(settings, db=db, progress=progress, on_data=frames.append)
         if settings["mode"] == "vision" and vision_model:
             options["model"] = vision_model
+        elif settings["mode"] == "auto" and vision_model:
+            options["fallback_vision_model"] = vision_model
         if re.search(r"\b(?:excel|xlsx)\b",standalone,re.I):
             options["excel"] = export
         result = answer(standalone, **options)
