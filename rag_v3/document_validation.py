@@ -4,7 +4,10 @@ import re
 from pathlib import Path
 from itertools import islice
 
-from .periods import period
+from .periods import MONTH, period
+
+# Reconsider previous automatic holds once when identity rules change.
+VALIDATION_REVISION = 2
 
 TYPES = {
     'annual report': r'\b(?:integrated\s+)?annual\s+(?:report|filing)\b',
@@ -15,6 +18,10 @@ TYPES = {
 QUARTER = r'\b(?:Q[1-4]\s*[-/]?\s*(?:FY\s*)?[\'’]?\s*(?:20\d{2}|\d{2})(?:\s*[-/]\s*(?:20\d{2}|\d{2}))?|[1-4]Q\s*FY\s*[\'’]?\s*(?:20\d{2}|\d{2})(?:\s*[-/]\s*(?:20\d{2}|\d{2}))?)\b'
 ANNUAL = r'\b(?:20\d{2}\s*[-–/]\s*(?:20\d{2}|\d{2})|FY\s*[\'’]?\s*(?:20\d{2}|\d{2})(?:\s*[-/]\s*(?:20\d{2}|\d{2}))?)\b'
 LEGAL = r'(?:limited|ltd\.?|inc\.?|corporation|corp\.?|plc|llc|ag|gmbh|sa)'
+LEGAL_NAME = rf'[A-Za-z][\w&.\-]*(?:\s+[\w&.\-]+){{0,8}}?\s+{LEGAL}\b'
+REPORT_DATE = rf'(?:\d{{1,2}}(?:st|nd|rd|th)?\s+{MONTH}\s+20\d{{2}}|{MONTH}\s+\d{{1,2}},?\s+20\d{{2}}|\d{{1,2}}[./-]\d{{1,2}}[./-]20\d{{2}})'
+QUARTER_END = re.compile(rf'\bquarter(?:\s*(?:/|and|&)\s*(?:year|(?:three|six|nine|twelve|3|6|9|12)\s+months?))?\s+ended\s+({REPORT_DATE})',re.I)
+WEBSITE = re.compile(r'\bwebsite\s*[:=]?\s*(?:https?://)?(?:www\.)?([a-z0-9-]+)\.(?:bank\.in|co\.in|com|in|org|net)\b',re.I)
 EXCHANGE = re.compile(r'\b(?:NSE\s*(?:symbol|code|ticker)?\s*[:=\-]|NASDAQ\s*[:=]|NYSE\s*[:=]|(?:trading|stock|scrip)\s+(?:symbol|ticker)\s*[:=]|company\s+code\s+no\.?\s*[:=]?)\s*([A-Z][A-Z0-9.&-]{1,18})\b', re.I)
 
 
@@ -60,7 +67,7 @@ def title_period(text, kind, fiscal_end=3):
             raw = re.sub(r'^([1-4])Q', r'Q\1', found[0], flags=re.I)
             return period(re.sub(r'\s*[-/]\s*','-',raw), fiscal_end=fiscal_end)
         # A printed quarter-ended date (not the call date).
-        found = re.search(r'\bquarter\s+ended\s+(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+20\d{2})', text, re.I)
+        found = QUARTER_END.search(text)
         if found:
             return period(found[1], group='quarter ended', fiscal_end=fiscal_end)
     else:
@@ -70,11 +77,71 @@ def title_period(text, kind, fiscal_end=3):
     return ''
 
 
+def contextual_issuer_candidates(lines, page):
+    """Recognize issuer-specific roles, not incidental company mentions.
+
+    Use first-party statements, auditor addressees and corroborated contact
+    blocks when a logo is an image or the cover text is incomplete.
+    """
+    text = ' '.join(lines)
+    candidates = []
+    if page <= 4:
+        first_party = re.search(rf'\bAt\s+({LEGAL_NAME})(?:\s*\([A-Za-z0-9.]+\))?\s*,?\s+(?:our|we)\b',text,re.I)
+        if first_party:
+            candidates.append((first_party[1],92,f'page {page}: {first_party[0][:180]}'))
+        if re.search(r"\bindependent\s+auditors?[’']?\s|\blimited review report\b",text,re.I):
+            for pattern in (rf'\bto\s+the\s+board\s+of\s+directors\s+of\s+({LEGAL_NAME})',
+                            rf'\b(?:annual|unaudited|audited|un-audited)\s+financial\s+results\s+of\s+({LEGAL_NAME})'):
+                match = re.search(pattern,text,re.I)
+                if match:
+                    candidates.append((match[1],94,f'page {page}: {match[0][:180]}'))
+    if page <= 8 and re.search(r'\b(?:overview|corporate profile|company profile|about us|corporate identity|facts & figures)\b',' '.join(lines[:12]),re.I):
+        for i,line in enumerate(lines[:25]):
+            statement = ' '.join(lines[i:i+3])
+            match = re.match(rf'({LEGAL_NAME})[.,\s]+(?:the\s+[^.]{{0,140}}?\s+)?(?:was\s+(?:founded|incorporated|established)|is\s+headquartered)\b',statement,re.I)
+            if match:
+                candidates.append((match[1],88,f'page {page}: {match[0][:180]}'))
+    # A registrar unit and a corresponding website corroborate the legal name.
+    # An arbitrary third-party domain on another page is not issuer evidence.
+    domains = {m[1].casefold() for m in WEBSITE.finditer(text)}
+    for match in re.finditer(rf'\bunit\s*:\s*({LEGAL_NAME})',text,re.I):
+        key = ''.join(name_parts(match[1]))
+        if key in domains:
+            candidates.append((match[1],93,f'page {page}: {match[0]} / Website: {key}'))
+    # A signed filing's email, CIN and website contact block can corroborate a
+    # ticker even if the adjacent company name has imperfect OCR.
+    if re.search(r'\bCIN\s*:',text,re.I) and re.search(r'\bE[.\s-]?mail\s*:',text,re.I):
+        for match in WEBSITE.finditer(text):
+            candidates.append((match[1],91,f'page {page}: {match[0]} (company contact block)'))
+    return candidates
+
+
+def presentation_period(samples, fiscal_end):
+    """Require a cover month and a matching financial reporting date.
+
+    A slide deck's publication date alone does not establish its fiscal quarter.
+    """
+    if not samples:
+        return ''
+    cover = ' '.join(samples[0].split())
+    month = re.search(rf'\binvestor\s+presentation\s+({MONTH}\s+20\d{{2}})\b',cover,re.I)
+    if not month:
+        return ''
+    stamp = period(month[1],fiscal_end=fiscal_end)
+    for sample in samples[1:8]:
+        for match in re.finditer(rf'\b(?:position|performance|results)\s+as\s+(?:on|at|of)\s+({REPORT_DATE})', ' '.join(sample.split()), re.I):
+            reported = period(match[1],fiscal_end=fiscal_end)
+            if reported[:7] == stamp:
+                return period(match[1],group='quarter ended',fiscal_end=fiscal_end)
+    return ''
+
+
 def issuer_candidates(samples):
     """Extract candidates from title/header lines and explicit ticker fields, not prose mentions."""
     candidates = []
     for page, sample in enumerate(samples, 1):
         lines = [' '.join(line.split()).strip('“”"\'–-') for line in sample.splitlines() if line.strip()]
+        candidates.extend(contextual_issuer_candidates(lines,page))
         for ticker in EXCHANGE.finditer(sample[:5000]):
             candidates.append((ticker[1].upper(), 100, f'page {page}: {ticker[0]}'))
         for index, line in enumerate(lines[:35]):
@@ -90,12 +157,20 @@ def issuer_candidates(samples):
             prefix = split[0].strip(' :|-')
             legal = re.fullmatch(rf'([A-Za-z][\w&.\-]*(?:\s+[\w&.\-]+){{0,8}}\s+{LEGAL})\b[. ]*', prefix, re.I)
             if legal and name_parts(legal[1]) not in ([],['pharma'],['bank'],['insurance'],['group'],['holdings']) and not re.search(r'\b(?:exchange|auditor|moderator|management:|secretarial|registrar|contact|director|manager|office|to the|registered|of|download|for|at)\b', prefix, re.I):
+                # A PDF may split a logo into "CITY" and "UNION BANK LIMITED".
+                # Suppress the shorter fragment only when the full joined name
+                # has independently appeared as an issuer on this same page.
+                if index and len(words(lines[index-1])) <= 2:
+                    joined = name_parts(lines[index-1]+' '+legal[1])
+                    if any(name_parts(name)==joined and evidence.startswith(f'page {page}:')
+                           for name,score,evidence in candidates if score>=85):
+                        continue
                 candidates.append((legal[1], 95 if page==1 and index<8 else 83 if index<8 else 55, f'page {page}: {line[:180]}'))
             elif len(split)>1 and 2 <= len(words(prefix)) <= 6 and len(prefix) >= 3 and not title_kind(prefix) and not re.search(r'\b(?:integrated|post|results|financial|performance|the|for|welcome|quarter|report|press|analyst|disclaimer|moderator|download|of|this|during)\b',prefix,re.I):
                 candidates.append((prefix, 90 if page==1 and index<5 else 65 if index<8 else 40, f'page {page}: {line[:180]}'))
             # A short, title-cased company header can identify a bank without
             # a corporate suffix. Avoid generic body phrases and financial rows.
-            if index < 5 and re.fullmatch(r'[A-Z][A-Za-z&.-]*(?:\s+[A-Z][A-Za-z&.-]*){1,5}',line) and re.search(r'\b(?:Bank|Pharma|Insurance|Industries|Holdings)$',line) and not re.search(r'\b(?:Reserve|Central|World|Other|Foreign|Commercial|National)\b',line):
+            if index < 5 and re.fullmatch(r'[A-Z][A-Za-z&.-]*(?:\s+[A-Z][A-Za-z&.-]*){1,5}',line) and re.search(r'\b(?:Bank|Pharma|Insurance|Industries|Holdings)$',line,re.I) and not re.search(r'\b(?:Reserve|Central|World|Other|Foreign|Commercial|National|At|Our|To|Smart|Way)\b',line,re.I):
                 candidates.append((line,88 if page==1 else 78,f'page {page}: {line}'))
             # Explicit issuer statement in an annual report's scope section.
             m = re.search(r"\b(?:this is|this report (?:covers|of))\s+([A-Za-z][\w&. -]{2,70}?)(?:[’']s)?\s+annual report\b", line, re.I)
@@ -110,13 +185,16 @@ def issuer_candidates(samples):
     return sorted(candidates, key=lambda entry: -entry[1])
 
 
-def classify(samples, company, source, fiscal_end=3):
-    candidates = issuer_candidates(samples)
+def classify(samples, company, source, fiscal_end=3, *, identity_samples=None):
+    # Native evidence can confirm the issuer while OCR supplies a title/date.
+    # A garbled OCR logo must not veto established native identity.
+    identity_samples = samples if identity_samples is None else identity_samples
+    candidates = issuer_candidates(identity_samples)
     # Logo OCR often outputs a compact ticker, separate brand words, or
     # "TICKER Legal Company Name". An exact standalone cover identifier is
     # useful, unlike mentions of the company elsewhere in the report.
-    if samples and re.search(r'\b(?:annual|investor|presentation|performance review|earnings|financial results|transcript)\b',samples[0],re.I):
-        lines=[' '.join(line.split()).strip('"\'') for line in samples[0].splitlines() if line.strip()]
+    if identity_samples and re.search(r'\b(?:annual|investor|presentation|performance review|earnings|financial results|transcript)\b',identity_samples[0],re.I):
+        lines=[' '.join(line.split()).strip('"\'') for line in identity_samples[0].splitlines() if line.strip()]
         key=''.join(words(company))
         for i,line in enumerate(lines[:40]):
             variants=[line]
@@ -135,12 +213,15 @@ def classify(samples, company, source, fiscal_end=3):
     matching = [c for c in top if matches_company(company,c[0])]
     # A name and a different exchange symbol can legitimately identify the same
     # company. A contradictory named issuer on the cover cannot be overridden.
-    conflicts = [c for c in top if not matches_company(company,c[0]) and c[1] >= 90
+    # A spelled-out domain can be the same verified legal name rather than a
+    # different company (e.g. a folder uses the issuer's initials).
+    matched_names = {''.join(name_parts(c[0])) for c in matching}
+    conflicts = [c for c in top if not matches_company(company,c[0]) and ''.join(name_parts(c[0])) not in matched_names and c[1] >= 90
                  and c[1] != 100 and (not matching or c[1]>=matching[0][1])]
     if not matching:
         # Official website contact fields are useful when a logo is an image.
         # Only exact identifier matches; never resolve a different issuer by substring.
-        for i,sample in enumerate(samples[:3],1):
+        for i,sample in enumerate(identity_samples[:3],1):
             for m in re.finditer(r'\b(?:www\.|website\s*[:=]?\s*(?:https?://)?(?:www\.)?)([a-z0-9-]+)\.(?:com|in|co\.in|org)\b',sample,re.I):
                 if matches_company(company,m[1]) and not top:
                     matching.append((m[1],75,f'page {i}: {m[0]}'))
@@ -153,7 +234,7 @@ def classify(samples, company, source, fiscal_end=3):
         issues.append('Issuer does not reliably match the expected company' if top else 'No reliable issuer identifier found in sampled content')
     # Prefer cover/title near the start. Subsequent pages may mention other report types/years.
     headings=[]
-    for page_no, sample in enumerate(samples[:4],1):
+    for page_no, sample in enumerate(samples[:8],1):
         lines = [' '.join(line.split()) for line in sample.splitlines() if line.strip()][:28]
         for i,line in enumerate(lines):
             line = re.sub(r'A\s+N\s+N\s+U\s+A\s+L\s+R\s+E\s+P\s+O\s+R\s+T','Annual Report',line,flags=re.I)
@@ -169,15 +250,21 @@ def classify(samples, company, source, fiscal_end=3):
             if current=='results':
                 score-=10
             date=''
-            for candidate in [line, *(lines[i+1:i+3]), *(lines[max(0,i-1):i]),combined]:
+            for candidate in [line, ' '.join(lines[i:i+3]), *(lines[i+1:i+3]), *(lines[max(0,i-1):i]),combined]:
                 date=title_period(candidate,current,fiscal_end)
                 if date:
                     break
             if date:
                 score+=10
+                # A formal filing subject with a dated quarter is stronger than
+                # the publication date or an incidental comparative heading.
+                if current=='results' and re.match(r'\s*(?:reg|subject)\s*:',line,re.I) and QUARTER_END.search(' '.join(lines[i:i+3])):
+                    score=max(score,87-page_no)
             headings.append((score,current,date, f'page {page_no}: {combined[:180]}'))
     best=max(headings,default=(0,'','',''),key=lambda item:item[0])
     kind,date=best[1:3] if best[0]>=48 else ('','')
+    if kind=='presentation' and not date:
+        date=presentation_period(samples,fiscal_end)
     supplied_kind = title_kind(source)
     supplied_period = title_period(source, supplied_kind, fiscal_end)
     if supplied_kind and kind and supplied_kind != kind:
@@ -189,7 +276,7 @@ def classify(samples, company, source, fiscal_end=3):
     if status == 'verified' and (supplied_kind and kind and supplied_kind != kind or supplied_period and date and supplied_period != date):
         status = 'correctable'
     sample_text = '\n'.join(samples)
-    return dict(status=status, issuer=issuer, document_type=kind or 'document', reporting_period=date,
+    return dict(status=status, validation_revision=VALIDATION_REVISION, issuer=issuer, document_type=kind or 'document', reporting_period=date,
                 reporting_period_end=reporting_period_end(date,fiscal_end),
                 evidence=evidence, period_evidence=best[3] if date else '', issues=issues, identifiers={
                     'tickers': list(dict.fromkeys(m[1].upper() for m in EXCHANGE.finditer(sample_text))),
@@ -231,18 +318,24 @@ def assess_document(path, company, source=None, fiscal_end=3, *, model=None, api
     try:
         samples = read_samples(path)
         result = classify(samples,company,source,fiscal_end)
-        if result['status'] == 'uncertain':
+        def incomplete(review):
+            return (review['status'] not in {'verified','correctable'} or
+                    review['document_type']=='document' or not review['reporting_period'])
+
+        if incomplete(result):
             samples = read_samples(path,8)
             result = classify(samples,company,source,fiscal_end)
-            if result['status'] == 'uncertain' and ocr:
-                # At most two cover pages, not eight expensive OCR calls.
-                cover = read_samples(path,1,ocr=True)
-                samples = cover + samples[1:]
-                result = classify(samples,company,source,fiscal_end)
-                if result['status']=='uncertain':
-                    second = read_samples(path,1,ocr=True,start=1)
-                    samples = cover + second + samples[2:]
-                    result = classify(samples,company,source,fiscal_end)
+            if incomplete(result) and ocr:
+                # At most two cover OCR calls. Use native identity if already
+                # established, and never discard it because of a noisy logo.
+                identity = samples if result['status'] in {'verified','correctable'} else None
+                for index in range(min(2,len(samples))):
+                    cover = read_samples(path,1,ocr=True,start=index)
+                    if cover:
+                        samples = [*samples[:index],cover[0],*samples[index+1:]]
+                        result = classify(samples,company,source,fiscal_end,identity_samples=identity)
+                    if not incomplete(result):
+                        break
         if result['status'] == 'uncertain' and model:
             import json
             from .search import client

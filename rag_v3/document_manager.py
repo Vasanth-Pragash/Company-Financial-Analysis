@@ -10,11 +10,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import closing
 
-from .document_validation import assess_document, classify, incoming_company
+from .document_validation import VALIDATION_REVISION, assess_document, classify, incoming_company
 from .store import DATABASE, ROOT, SUPPORTED, connect, digest
 
 ACTIVE = {'verified', 'correctable', 'approved', 'trusted'}
 BLOCKED = {'excluded', 'deleted'}
+
+
+def outdated_automatic_hold(review):
+    """Retry old identity decisions once; do not undo analyst decisions."""
+    return (review is not None and review['status'] in {'uncertain','conflict'} and
+            review['metadata'].get('validation_revision') != VALIDATION_REVISION)
 
 
 def now():
@@ -54,7 +60,11 @@ def validate_source(con, path, checksum, company, source, fiscal_end, *, model=N
     # Explicit exclusion/deletion persists even if a file at the path is replaced.
     if old and (old['status'] in BLOCKED or old['status']=='possible_duplicate' and old['digest']==checksum):
         return old
-    cached = old and old['digest']==checksum and old['expected_company']==company and old['fiscal_end']==fiscal_end and old['status'] not in {'missing','error'} and (not refresh or old['status'] in {'verified','correctable','approved'}) and (old['status']!='trusted' or trusted)
+    cached = (old and old['digest']==checksum and old['expected_company']==company
+              and old['fiscal_end']==fiscal_end and old['status'] not in {'missing','error'}
+              and not outdated_automatic_hold(old)
+              and (not refresh or old['status'] in {'verified','correctable','approved'})
+              and (old['status']!='trusted' or trusted))
     if old and old['digest']==checksum and old['status']=='approved':
         cached = True
     assigned = old['assigned_company'] if cached else company
@@ -226,7 +236,10 @@ def update_native_metadata(con, file_row, metadata, *, invalidate=False):
 
 
 def audit_documents(company=None, *, db=DATABASE, apply=False):
-    """Audit cached first pages, no model calls. Preview by default; apply quarantines."""
+    """Audit cached pages and retry unresolved identity from the original.
+
+    No model calls; bounded cover OCR only when needed. Preview by default.
+    """
     output = []
     with closing(connect(db)) as con:
         files = [dict(r) for r in con.execute('SELECT * FROM files ORDER BY company,source') if company is None or r['company']==company]
@@ -245,11 +258,22 @@ def audit_documents(company=None, *, db=DATABASE, apply=False):
                         if apply:
                             with con:
                                 save_review(con,f['path'],f['digest'],existing['expected_company'],existing['source'],existing['fiscal_end'],metadata,assigned=existing['assigned_company'],action='audit')
+                    elif outdated_automatic_hold(existing):
+                        # A previous classifier may have hidden an otherwise
+                        # intact document. Recheck content, not its filename.
+                        if apply:
+                            updated=validate_source(con,f['path'],f['digest'],existing['expected_company'],existing['source'],existing['fiscal_end'])
+                            metadata=dict(updated['metadata'],status=updated['status'])
+                        else:
+                            expected=existing['expected_company']
+                            assigned=incoming_company(f['path']) if expected.casefold()=='incoming' else expected
+                            if assigned:
+                                metadata=assess_document(f['path'],assigned,existing['source'],existing['fiscal_end'])
                 output.append(dict(company=f['company'],source=f['source'],path=f['path'],**metadata))
                 continue
             samples = [r[0] for r in con.execute('SELECT body FROM pages WHERE file_id=? ORDER BY page LIMIT 8',(f['id'],))]
             metadata = classify(samples[:3],f['company'],f['source'],f['fiscal_end'])
-            if metadata['status']=='uncertain':
+            if metadata['status'] not in ACTIVE or metadata['document_type']=='document' or not metadata['reporting_period']:
                 metadata = classify(samples,f['company'],f['source'],f['fiscal_end'])
             try:
                 intact=Path(f['path']).is_file() and digest(Path(f['path']))==f['digest']
@@ -258,6 +282,10 @@ def audit_documents(company=None, *, db=DATABASE, apply=False):
             if not intact:
                 metadata['status']='uncertain'
                 metadata['issues'].append('Original missing or modified; re-ingest the current edition')
+            elif metadata['status'] not in ACTIVE or metadata['document_type']=='document' or not metadata['reporting_period']:
+                # Cached pages may be from a scan or image-heavy cover; the
+                # same original-document fallback is used by normal ingestion.
+                metadata=assess_document(f['path'],f['company'],f['source'],f['fiscal_end'])
             other = con.execute('SELECT company,source,path FROM active_files WHERE digest=? AND id<? ORDER BY id LIMIT 1',(f['digest'],f['id'])).fetchone()
             if other and metadata['status'] in ACTIVE:
                 metadata.update(status='duplicate',duplicate_of=dict(other))

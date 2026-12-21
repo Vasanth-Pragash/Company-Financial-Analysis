@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from aiohttp.test_utils import TestClient, TestServer
@@ -157,6 +158,71 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(result['reporting_period'],'Q3 FY2025')
         self.assertEqual(result['reporting_period_end'],'2024-12-31')
         self.assertEqual(result['status'],'verified')
+
+    def test_first_party_annual_report_without_text_logo(self):
+        samples=['Annual Report\n2021-22',
+                 'At Alpha Beta Limited (ABL), our commitment to customers is unwavering.']
+        result=classify(samples,'ALPHABETA','misnamed.pdf')
+        self.assertEqual((result['status'],result['issuer'],result['reporting_period']),
+                         ('verified','Alpha Beta Limited','FY2022'))
+        # A different legal name on the real cover cannot be overridden by
+        # a quotation mentioning the expected issuer inside the document.
+        wrong=classify(['Gamma Delta Limited\nAnnual Report\n2021-22',samples[1]],
+                       'ALPHABETA','Alpha Beta Annual Report.pdf')
+        self.assertNotIn(wrong['status'],{'verified','correctable'})
+
+    def test_registrar_and_noisy_ocr_cover(self):
+        native=['', '', 'Registrar & Share Transfer Agents\nWebsite: www.alphabetabank.com\n(Unit : Alpha Beta Bank Limited)']
+        cover='ANNUAL\nREPORT\n2021 - 22\nALPHA B3TA BANK LIMITED'
+        def read(_path,limit=3,*,ocr=False,start=0):
+            return [cover] if ocr and start==0 else native[start:start+limit]
+        with patch('rag_v3.document_validation.read_samples',side_effect=read):
+            result=assess_document('unrelated-filename.pdf','ABB')
+        self.assertEqual((result['status'],result['issuer'],result['document_type'],result['reporting_period']),
+                         ('verified','Alpha Beta Bank Limited','annual report','FY2022'))
+        # A contact block for another issuer is not sufficient to approve the
+        # file under a different company or an arbitrary matching filename.
+        self.assertNotIn(classify(native,'GAMMA','Gamma Annual Report.pdf')['status'],{'verified','correctable'})
+
+    def test_presentation_month_needs_financial_reporting_evidence(self):
+        cover='INVESTOR\nPRESENTATION\nMarch 2024'
+        overview='Overview\nPosition as on 31.03.2024\nFACTS & FIGURES\nAlpha Beta Bank Ltd., the oldest bank, was founded in 1904.'
+        result=classify([cover,'Disclaimer',overview],'ABB','Presentation.pdf')
+        self.assertEqual((result['status'],result['reporting_period']),('verified','Q4 FY2024'))
+        no_period=classify([cover,'Alpha Beta Bank Limited'],'ABB','Q4 FY24.pdf')
+        self.assertEqual(no_period['reporting_period'],'')
+
+    def test_auditor_addressee_and_combined_reporting_duration(self):
+        for subject, expected in [('quarter/nine months ended 31st\nDecember 2024','Q3 FY2025'),
+                                  ('quarter / year ended March 31, 2026','Q4 FY2026')]:
+            with self.subTest(subject=subject):
+                result=classify(['January 20, 2025\nReg : Audited Financial Results of the Bank for the '+subject,
+                                 'Independent Auditors’ Report\nTo The Board of Directors of The Alpha Beta Bank Limited'],
+                                'ABB','Financial Results.pdf')
+                self.assertEqual((result['status'],result['document_type'],result['reporting_period']),
+                                 ('verified','results',expected))
+
+    def test_stale_automatic_hold_recovers_without_reingesting(self):
+        self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        self.ingest()
+        original=next(pages('ALPHABETA',db=self.db))
+        document=list_documents(db=self.db)[0]
+        metadata=dict(document['metadata'],status='uncertain',validation_revision=1)
+        with closing(connect(self.db)) as con,con:
+            con.execute('UPDATE document_reviews SET status=?,metadata=? WHERE id=?',
+                        ('uncertain',json.dumps(metadata),document['id']))
+            con.execute('INSERT INTO selective_pages(page_id,config,route,quality,details) VALUES(?,?,?,?,?)',
+                        (original['page_id'],'prior-checkpoint','native','complete','{}'))
+        # Existing automatic decisions are retried after a policy upgrade, but
+        # an unchanged approved source and checkpoint need no parser/model run.
+        self.assertEqual(audit_documents(db=self.db)[0]['status'],'verified')
+        self.assertEqual(list_documents(db=self.db)[0]['status'],'uncertain')
+        self.assertEqual(self.ingest(),[('A.txt','cached')])
+        self.assertEqual(next(pages('ALPHABETA',db=self.db))['page_id'],original['page_id'])
+        with closing(connect(self.db)) as con:
+            self.assertEqual(con.execute('SELECT config FROM selective_pages').fetchone()[0],'prior-checkpoint')
+        exclude_document(document['id'],db=self.db)
+        self.assertEqual(self.ingest(),[])
 
     def test_incoming_folder_route_without_registry(self):
         inbox=self.root/'Incoming_documents';inbox.mkdir()

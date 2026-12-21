@@ -376,11 +376,11 @@ Copyright (c) 2026 Vasanth Pragash. See [`LICENSE`](LICENSE) for the repository 
 
 ## Source validation and document management (V3)
 
-New and existing sources are reviewed by content before native ingestion. There is **no maintained company master or synthesized identity registry**: each decision is tied to the original path, SHA-256 edition, expected company, detected issuer and the observed document metadata. A folder name is only a proposed attribution. Static PDF title/identifier checks read up to eight pages; unresolved identity can use at most two offline cover-page OCR calls. An optional local text-model classifier returns a suggested issuer with a literal quote; it cannot approve an ambiguous document automatically. Identity validation is not document authentication.
+New and existing sources are reviewed by content before native ingestion. There is **no maintained company master or synthesized identity registry**: each decision is tied to the original path, SHA-256 edition, expected company, detected issuer and the observed document metadata. A folder name is only a proposed attribution. Static PDF title/identifier checks read up to eight pages, including first-party issuer statements, auditors' addressees and corroborated registrar/contact details. Unresolved issuer, type or reporting period can use at most two offline cover-page OCR calls; reliable native issuer evidence takes precedence over noisy OCR. An optional local text-model classifier returns a suggested issuer with a literal quote; it cannot approve an ambiguous document automatically. Identity validation is not document authentication.
 
 - `verified`: issuer matches; the reported period/type may still be unconfirmed. No filename period is assumed for reviewed files.
 - `correctable`: issuer matches but a recognized reporting period or document type contradicts the filename. Retrieval uses content metadata, and citations retain the original filename.
-- `conflict`, `uncertain`, `duplicate`, `possible_duplicate`, `missing`: held out of new queries. Resolve in the document manager. Distinct files for the same company/type/period with identical substantial normalized native text are flagged as possible duplicates after native parsing, before model enrichment; they are not assumed to have identical visual data.
+- `conflict`, `uncertain`, `duplicate`, `possible_duplicate`, `missing`: held out of new queries. Resolve in the document manager. Automatically uncertain/conflicting editions are retried once when the validation policy changes, or on an explicit refresh; approved, excluded and deleted decisions are not silently overridden. Distinct files for the same company/type/period with identical substantial normalized native text are flagged as possible duplicates after native parsing, before model enrichment; they are not assumed to have identical visual data.
 - `approved`: analyst explicitly confirms metadata for that exact file edition. A different digest requires a new review.
 - `excluded`: retains indexed evidence but makes it unavailable to all supported query routes. `deleted`: removes indexed evidence, queues Chroma deletion across model collections, and retains a tombstone preventing automatic re-import. Original files are never deleted or moved.
 - `legacy`: an older index entry without a source decision. It remains accessible until audited or revalidated; preview the legacy audit before applying it. `trusted` is an explicit compatibility mode only for known synthetic/test inputs.
@@ -393,7 +393,8 @@ from rag_v3 import (validate_documents, list_documents, audit_documents,
                     restore_document, delete_document, document_history,
                     cleanup_document_vectors)
 
-# Optional dry-run over EXISTING cached native pages (no LLM/OCR, no re-ingestion).
+# Optional dry-run over EXISTING cached native pages (no LLM, no re-ingestion;
+# bounded original-cover OCR may be used when the cached identity is incomplete).
 preview = audit_documents(apply=False)
 # audit_documents(apply=True)  # Persists decisions; held sources disappear from queries.
 
