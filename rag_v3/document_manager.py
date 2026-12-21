@@ -7,7 +7,7 @@ master is maintained. Excluded documents cannot reappear on a normal refresh.
 import json
 import sqlite3
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from contextlib import closing
 
 from .document_validation import VALIDATION_REVISION, assess_document, classify, incoming_company
@@ -45,32 +45,51 @@ def event(con, doc_id, action, details):
 
 def save_review(con, path, checksum, company, source, fiscal_end, metadata, *, assigned=None, action='validate'):
     path = str(Path(path).resolve())
+    previous = review_row(con,path)
     con.execute('''INSERT INTO document_reviews(path,digest,expected_company,assigned_company,source,fiscal_end,status,metadata,updated)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET digest=excluded.digest,
         expected_company=excluded.expected_company,assigned_company=excluded.assigned_company,
         source=excluded.source,fiscal_end=excluded.fiscal_end,status=excluded.status,metadata=excluded.metadata,updated=excluded.updated''',
         (path,checksum,company,assigned or company,source,fiscal_end,metadata['status'],json.dumps(metadata,ensure_ascii=False),now()))
     row = review_row(con,path)
-    event(con,row['id'],action,{'status':row['status'],'company':row['assigned_company'],'digest':checksum,'issues':metadata.get('issues',[])})
+    details = {'status':row['status'],'company':row['assigned_company'],'digest':checksum,'issues':metadata.get('issues',[])}
+    if previous:
+        changes = []
+        for label, old, new in (
+            ('Company',previous['assigned_company'],row['assigned_company']),
+            ('Document type',previous['metadata'].get('document_type'),metadata.get('document_type')),
+            ('Reporting period',previous['metadata'].get('reporting_period'),metadata.get('reporting_period')),
+            ('Fiscal year-end month',previous['fiscal_end'],row['fiscal_end']),
+        ):
+            if old != new and (old or new):
+                changes.append(f'{label}: {old or "unconfirmed"} → {new or "unconfirmed"}')
+        if previous['digest'] != checksum:
+            changes.append('Source file contents changed')
+        details.update(previous_status=previous['status'],changes=changes)
+    event(con,row['id'],action,details)
     return row
 
 
-def validate_source(con, path, checksum, company, source, fiscal_end, *, model=None, ocr=True, refresh=False, trusted=False):
+def validate_source(con, path, checksum, company, source, fiscal_end, *, model=None, ocr=True, refresh=False, trusted=False, revalidate=False):
     old = review_row(con,path)
     # Explicit exclusion/deletion persists even if a file at the path is replaced.
-    if old and (old['status'] in BLOCKED or old['status']=='possible_duplicate' and old['digest']==checksum):
+    if not revalidate and old and (old['status'] in BLOCKED or old['status']=='possible_duplicate' and old['digest']==checksum):
         return old
     cached = (old and old['digest']==checksum and old['expected_company']==company
               and old['fiscal_end']==fiscal_end and old['status'] not in {'missing','error'}
-              and not outdated_automatic_hold(old)
+              and not outdated_automatic_hold(old) and not revalidate
               and (not refresh or old['status'] in {'verified','correctable','approved'})
               and (old['status']!='trusted' or trusted))
-    if old and old['digest']==checksum and old['status']=='approved':
+    # Explicit single-file re-ingestion rechecks automatic decisions, but a
+    # manually approved, unchanged edition remains the analyst's decision.
+    approved = (old and old['digest']==checksum and
+                (old['status']=='approved' or revalidate and old['status']=='excluded' and old['metadata'].get('status')=='approved'))
+    if approved:
         cached = True
     assigned = old['assigned_company'] if cached else company
     end = old['fiscal_end'] if cached else fiscal_end
     if cached:
-        metadata=dict(old['metadata'],status=old['status'])
+        metadata=dict(old['metadata'],status='approved' if approved else old['status'])
     elif trusted:
         metadata=dict(status='trusted',issuer='',document_type='',reporting_period='',issues=['Caller explicitly bypassed identity validation'],evidence='')
     else:
@@ -183,10 +202,11 @@ def cleanup_document_vectors(*, db=DATABASE):
                 collections = []
             cleaned = 0
             for job in jobs:
-                # A later restore/reingest could have made this exact edition active again.
+                # A later restore/reingest could have made this edition indexed
+                # again. Protect even a held file's retained native/vector cache.
                 keys = ('company','source') if job['digest']=='*' else ('company','source','digest')
                 values=tuple(job[k] for k in keys)
-                if not con.execute('SELECT 1 FROM active_files WHERE '+' AND '.join(k+'=?' for k in keys),values).fetchone():
+                if not con.execute('SELECT 1 FROM files WHERE '+' AND '.join(k+'=?' for k in keys),values).fetchone():
                     where = {'$and':[{k if k!='digest' else 'source_digest':{'$eq':job[k]}} for k in keys]}
                     for collection in collections:
                         collection.delete(where=where)
@@ -201,19 +221,72 @@ def cleanup_document_vectors(*, db=DATABASE):
                 client.close()
 
 
+def document_updates(doc, history):
+    """Explain current attribution corrections and the most recent real change.
+
+    A routine scan of an unchanged file is not a correction. Older audit
+    records also contain enough information to identify a recovered hold.
+    """
+    from .document_validation import title_kind, title_period
+    metadata = doc['metadata']
+    changes = []
+    if doc['status'] not in BLOCKED:
+        if doc['expected_company'] != doc['assigned_company']:
+            changes.append(f"Company: {doc['expected_company']} → {doc['assigned_company']}")
+        kind = title_kind(doc['source'])
+        stated = title_period(doc['source'],kind,doc['fiscal_end'])
+        actual_kind, actual_period = metadata.get('document_type'), metadata.get('reporting_period')
+        if kind and actual_kind and actual_kind!='document' and kind!=actual_kind:
+            changes.append(f'Document type: {kind} → {actual_kind}')
+        if stated and actual_period and stated!=actual_period:
+            changes.append(f'Reporting period: {stated} → {actual_period}')
+    last_review_changes, transition, previous_status, last_ingestion = [], None, None, None
+    for item in history:
+        data = json.loads(item['details'])
+        action = item['action']
+        status = data.get('status') or {'exclude':'excluded','delete':'deleted'}.get(action)
+        prior = data.get('previous_status') or previous_status
+        if status and prior and status!=prior:
+            transition = (prior,status)
+        if status:
+            previous_status = status
+        if data.get('changes'):
+            last_review_changes = data['changes']
+        if action in {'native_indexed','reingest','reingest_failed'}:
+            last_ingestion = dict(action=action,created=item['created'],summary=data.get('summary',{}))
+    if doc['status'] not in BLOCKED:
+        changes.extend(last_review_changes)
+        if transition and transition[1]==doc['status']:
+            changes.append(f'Validation: {transition[0]} → {transition[1]}')
+    return list(dict.fromkeys(changes)), last_ingestion
+
+
 def list_documents(company=None, *, db=DATABASE):
-    """Include both registered reviews and legacy indexed files awaiting audit."""
+    """Include registered and legacy files with concise, source-backed changes."""
     with closing(connect(db)) as con:
+        from collections import defaultdict
+        histories = defaultdict(list)
+        for item in con.execute('SELECT document_id,action,details,created FROM document_events ORDER BY id'):
+            histories[item['document_id']].append(dict(item))
+        page_counts = {r['path']:r['pages'] for r in con.execute('SELECT f.path,count(p.id) AS pages FROM files f LEFT JOIN pages p ON p.file_id=f.id GROUP BY f.path')}
+        pending = {(r['company'],r['source']) for r in con.execute('SELECT company,source FROM document_vector_cleanup')}
         rows = []
         for row in con.execute('SELECT * FROM document_reviews ORDER BY assigned_company,source'):
             doc = decode(row)
             doc['indexed'] = bool(con.execute('SELECT 1 FROM active_files WHERE path=? AND digest=?',(doc['path'],doc['digest'])).fetchone())
+            doc['pages'] = page_counts.get(doc['path'],0)
+            attributed = {doc['assigned_company']}
+            attributed.update(json.loads(item['details']).get('company') for item in histories[doc['id']])
+            doc['cleanup_pending'] = any((company,doc['source']) in pending for company in attributed)
+            doc['changes'],doc['last_ingestion'] = document_updates(doc,histories[doc['id']])
             rows.append(doc)
         for row in con.execute('SELECT * FROM files WHERE path NOT IN (SELECT path FROM document_reviews) ORDER BY company,source'):
             doc = dict(row)
-            doc.update(id=None,expected_company=doc['company'],assigned_company=doc['company'],status='legacy',indexed=True,metadata={})
+            doc.update(legacy_file_id=doc['id'],id=None,expected_company=doc['company'],assigned_company=doc['company'],status='legacy',indexed=True,metadata={},
+                       pages=page_counts.get(doc['path'],0),changes=[],last_ingestion=None,cleanup_pending=(doc['company'],doc['source']) in pending)
             rows.append(doc)
-        return [r for r in rows if company is None or company in (r['assigned_company'],r['expected_company'])]
+        return sorted((r for r in rows if company is None or company in (r['assigned_company'],r['expected_company'])),
+                      key=lambda row:(row['assigned_company'],row['source']))
 
 
 def update_native_metadata(con, file_row, metadata, *, invalidate=False):
@@ -343,6 +416,26 @@ def get_document(con, document_id):
     return decode(row)
 
 
+def selected_document(con, document_id=None, *, legacy_file_id=None, expected_path=None, expected_digest=None):
+    """Resolve a server-owned review or exact legacy file; never accept a path to ingest."""
+    if type(document_id) is int and document_id > 0 and legacy_file_id is None:
+        row = get_document(con,document_id)
+    elif document_id is None and type(legacy_file_id) is int and legacy_file_id > 0:
+        file = con.execute('SELECT * FROM files WHERE id=? AND path NOT IN (SELECT path FROM document_reviews)',(legacy_file_id,)).fetchone()
+        # SQLite file IDs can be reused after deletion. Require both identity
+        # checks before acting on a legacy selection from a browser.
+        if not file or expected_path!=file['path'] or expected_digest!=file['digest']:
+            raise ValueError('The selected file has changed. Refresh the document list.')
+        row = dict(file)
+        row.update(id=None,expected_company=row['company'],assigned_company=row['company'],status='legacy',metadata={})
+    else:
+        raise ValueError('Select one document first.')
+    if (expected_path is not None and expected_path!=row['path'] or
+            expected_digest is not None and expected_digest!=row['digest']):
+        raise ValueError('The selected document has changed. Refresh the document list.')
+    return row
+
+
 def document_history(document_id, *, db=DATABASE):
     with closing(connect(db)) as con:
         get_document(con,document_id)
@@ -359,16 +452,87 @@ def exclude_document(document_id, *, db=DATABASE):
     return {'status':'excluded'}
 
 
-def delete_document(document_id, *, db=DATABASE):
+def delete_document(document_id=None, *, db=DATABASE, legacy_file_id=None, expected_path=None, expected_digest=None):
     """Purge indexed evidence; keep original file and a tombstone to block re-import."""
     with closing(connect(db)) as con, con:
-        row=get_document(con,document_id)
+        row=selected_document(con,document_id,legacy_file_id=legacy_file_id,expected_path=expected_path,expected_digest=expected_digest)
+        if row['id'] is None:
+            # Register a tombstone for an old index entry within this same
+            # transaction. No corpus-wide audit is necessary to delete it.
+            row=save_review(con,row['path'],row['digest'],row['expected_company'],row['source'],row['fiscal_end'],
+                            {'status':'trusted','issues':[]},action='legacy_delete')
+        document_id=row['id']
         rows=indexed_rows(con,row['path'])
-        queue_vectors(con,[dict(f,digest='*') for f in rows] or [{'company':row['assigned_company'],'source':row['source'],'digest':'*'}])
+        # The file's owned index keys can be purged across all revisions.
+        # For prior attributions or unindexed reviews, only remove known
+        # editions and never erase another file with the same company/name.
+        jobs=[dict(f,digest='*') for f in rows]
+        editions={(row['assigned_company'],row['digest'])}
+        for item in con.execute('SELECT details FROM document_events WHERE document_id=?',(document_id,)):
+            details=json.loads(item[0])
+            if details.get('company') and details.get('digest'):
+                editions.add((details['company'],details['digest']))
+        for company,checksum in editions:
+            if not checksum or any(f['company']==company and f['source']==row['source'] for f in rows):
+                continue
+            if not con.execute('SELECT 1 FROM files WHERE company=? AND source=? AND path<>?',(company,row['source'],row['path'])).fetchone():
+                jobs.append({'company':company,'source':row['source'],'digest':checksum})
+        queue_vectors(con,jobs)
         con.execute('DELETE FROM files WHERE path=?',(row['path'],))
         con.execute("UPDATE document_reviews SET status='deleted',metadata=?,updated=? WHERE id=?",(json.dumps({'status':'deleted','issues':['Indexed evidence removed. Original file retained.']}),now(),document_id))
         event(con,document_id,'delete',{'indexed_files_removed':len(rows)})
     return {'status':'deleted',**cleanup_document_vectors(db=db)}
+
+
+def reingest_document(document_id=None, *, db=DATABASE, legacy_file_id=None, expected_path=None, expected_digest=None, **ingestion_options):
+    """Revalidate and rebuild just the selected original, including its embeddings.
+
+    Use the normal pipeline (including its model preflight and duplicate
+    controls). Identical vector revisions can be reused; changed evidence is
+    embedded again. Explicit re-ingestion is the only GUI action that can
+    reactivate a deleted or excluded source.
+    """
+    from .pipeline import run_ingest
+    with closing(connect(db)) as con:
+        row=selected_document(con,document_id,legacy_file_id=legacy_file_id,expected_path=expected_path,expected_digest=expected_digest)
+    path=Path(row['path'])
+    source=PurePosixPath(row['source'])
+    if source.is_absolute() or not source.parts or '..' in source.parts or len(source.parts)>len(path.parents):
+        raise ValueError('Invalid stored source name.')
+    folder=path.parents[len(source.parts)-1]
+    if (folder.joinpath(*source.parts).resolve()!=path or path.resolve()!=path or not path.is_file()):
+        raise FileNotFoundError('The original file is missing or has moved.')
+    if row['status']=='deleted':
+        # Complete a previous deletion before reactivating its edition, which
+        # would otherwise make the old vector cleanup job skip active data.
+        cleanup_document_vectors(db=db)
+        with closing(connect(db)) as con:
+            if con.execute('SELECT 1 FROM document_vector_cleanup WHERE company=? AND source=?',
+                           (row['assigned_company'],row['source'])).fetchone():
+                raise RuntimeError('Previous embedding deletion is still pending. Retry deleting the selected file.')
+    # Do not allow callers to substitute a folder, file filter or unsafe
+    # trusted mode for the stored document selection.
+    options={**ingestion_options,'db':db,'folder':folder,'files':[row['source']],
+             'fiscal_end':row['fiscal_end'],'force':True,'refresh_enrichment':True,
+             'validate_identity':True,'revalidate_identity':True,'page_numbers':None}
+    try:
+        summary=run_ingest(row['expected_company'],**options)
+    except Exception as error:
+        # Native extraction may already have succeeded before enrichment or
+        # embedding failed. Keep the actual checkpoint and record the failure.
+        with closing(connect(db)) as con,con:
+            current=review_row(con,path)
+            if current:
+                event(con,current['id'],'reingest_failed',{'status':current['status'],'summary':str(error)[:500]})
+        raise
+    with closing(connect(db)) as con,con:
+        current=review_row(con,path)
+        if current:
+            indexed=bool(con.execute('SELECT 1 FROM active_files WHERE path=? AND digest=?',(current['path'],current['digest'])).fetchone())
+            event(con,current['id'],'reingest',{'status':current['status'],'previous_status':row['status'],
+                                               'summary':summary,'digest':current['digest']})
+            return {'status':current['status'],'indexed':indexed,'summary':summary,'issues':current['metadata'].get('issues',[])}
+    raise RuntimeError('Ingestion did not record a review for the selected file.')
 
 
 def restore_document(document_id, *, db=DATABASE):
@@ -397,12 +561,12 @@ def restore_document(document_id, *, db=DATABASE):
         return check_text_duplicate(con,result) if result['status'] in ACTIVE else result
 
 
-def approve_document(document_id, *, company=None, reporting_period=None, document_type=None, fiscal_end=None, db=DATABASE):
+def approve_document(document_id, *, company=None, reporting_period=None, document_type=None, fiscal_end=None, db=DATABASE, expected_path=None, expected_digest=None):
     """Explicit review of the exact edition. Never silently resolve a changed file."""
     from .periods import period
     from .document_validation import reporting_period_end
     with closing(connect(db)) as con:
-        row=get_document(con,document_id)
+        row=selected_document(con,document_id,expected_path=expected_path,expected_digest=expected_digest)
         if row['status'] in BLOCKED:
             raise ValueError('Restore this document before approving it.')
         path=Path(row['path'])

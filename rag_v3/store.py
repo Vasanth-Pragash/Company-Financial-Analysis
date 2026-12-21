@@ -219,9 +219,9 @@ def index_file(con, key, path, checksum, version, fiscal_end, unit_model, review
 
 def ingest(company="KVB", *, folder=None, db=DATABASE, fiscal_end=3, force=False,
            files=None, unit_model=None, validate_identity=True, validation_model=None,
-           validation_ocr=True, routes=None):
+           validation_ocr=True, revalidate_identity=False, routes=None):
     """Validate and index changed sources. Explicit trusted inputs may opt out of identity checks."""
-    from .document_manager import (ACTIVE, BLOCKED, validate_source, review_row, queue_vectors, cleanup_document_vectors, save_review, check_text_duplicate)
+    from .document_manager import (ACTIVE, BLOCKED, validate_source, review_row, queue_vectors, cleanup_document_vectors, save_review, check_text_duplicate, event)
     if fiscal_end not in range(1, 13):
         raise ValueError("Use a fiscal year end month from 1 to 12.")
     folder = Path(folder or ROOT / f"{company}_documents").resolve()
@@ -240,6 +240,8 @@ def ingest(company="KVB", *, folder=None, db=DATABASE, fiscal_end=3, force=False
     paths = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*")
              if p.is_file() and not p.name.startswith("~$") and p.suffix.lower() in SUPPORTED | {".ppt"}}
     selected = [files] if isinstance(files, str) else files
+    if revalidate_identity and (not validate_identity or selected is None or len(selected)!=1):
+        raise ValueError('Explicit revalidation requires one selected file and identity validation.')
     if selected is not None and set(selected)-set(paths):
         raise FileNotFoundError(f"Unknown source files: {sorted(set(selected)-set(paths))}")
     con = connect(db)
@@ -258,7 +260,8 @@ def ingest(company="KVB", *, folder=None, db=DATABASE, fiscal_end=3, force=False
                 print(f"  {source} | held out: unreadable source",flush=True)
                 continue
             review = validate_source(con,path,checksum,company,source,fiscal_end,
-                                     model=validation_model,ocr=validation_ocr,trusted=not validate_identity)
+                                     model=validation_model,ocr=validation_ocr,trusted=not validate_identity,
+                                     revalidate=revalidate_identity)
             if review["status"] not in ACTIVE:
                 print(f"  {source} | held out: {review['status']} ({'; '.join(review['metadata'].get('issues', []))})",flush=True)
                 continue
@@ -298,6 +301,9 @@ def ingest(company="KVB", *, folder=None, db=DATABASE, fiscal_end=3, force=False
                 if review['status'] not in ACTIVE:
                     print(f"  {source} | held out: {review['status']}",flush=True)
                     continue
+            if summary != 'cached':
+                with con:
+                    event(con,review['id'],'native_indexed',{'status':review['status'],'summary':summary})
             results.append((source,summary))
             if routes is not None:
                 routes.append((assigned,source,summary))

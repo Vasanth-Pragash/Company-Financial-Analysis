@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from rag_v3 import (ingest, pages, run_ingest, list_documents, validate_documents,
                     audit_documents, approve_document, reclassify_document,
-                    exclude_document, restore_document, delete_document, document_history)
+                    exclude_document, restore_document, delete_document, reingest_document, document_history)
 from rag_v3.document_validation import classify, assess_document
 from rag_v3.query_plan import catalog, document_periods, file_type
 from rag_v3.store import connect
@@ -130,6 +130,96 @@ class DocumentTests(unittest.TestCase):
         self.assertTrue(original.exists())
         self.assertEqual(self.ingest(),[])
         self.assertEqual(list_documents(db=self.db)[0]['status'],'deleted')
+
+    def test_delete_unindexed_name_collision_preserves_other_file_cache(self):
+        original=self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        self.ingest()
+        records=flat(chunk_groups(list(pages('ALPHABETA',db=self.db))))
+        with open_index(self.db,'test-model',create=True) as index:
+            index.put(records,np.tile([[1.,0.]],(len(records),1)))
+            original_ids=set(index.collection.get()['ids'])
+        other=self.root/'other'
+        other.mkdir()
+        collision=other/original.name
+        collision.write_text('Alpha Beta Limited\nAnnual Report FY2026\nRevenue 30',encoding='utf8')
+        ingest('ALPHABETA',folder=other,db=self.db,validation_ocr=False)
+        docs={d['path']:d for d in list_documents(db=self.db)}
+        self.assertFalse(docs[str(collision.resolve())]['indexed'])
+        exclude_document(docs[str(original.resolve())]['id'],db=self.db)
+        self.assertEqual(delete_document(docs[str(collision.resolve())]['id'],db=self.db)['pending'],0)
+        with open_index(self.db,'test-model') as index:
+            self.assertEqual(set(index.collection.get()['ids']),original_ids)
+        restore_document(docs[str(original.resolve())]['id'],db=self.db)
+        self.assertEqual(len(list(pages('ALPHABETA',db=self.db))),1)
+
+    @patch('rag_v3.pipeline.client')
+    @patch('rag_v3.search.client')
+    def test_reingest_one_file_refreshes_vectors_and_reports_changes(self, search_client, pipeline_client):
+        from rag_v3.search import embed, indexed
+        api=search_client.return_value
+        pipeline_client.return_value=api
+        api.list.return_value={'models':[{'model':'test-embed','digest':'test-digest'}]}
+        api.show.return_value={'modelinfo':{'test.context_length':8192}}
+        api.embed.side_effect=lambda **kw:{'embeddings':[[1.,0.] for _ in kw['input']]}
+        target=self.write('Annual Report FY2025.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        sibling=self.write('Annual Report FY2024.txt','Alpha Beta Limited\nAnnual Report FY2024\nRevenue 10')
+        self.ingest()
+        embed('ALPHABETA',db=self.db,model='test-embed')
+        untouched=next(pages('ALPHABETA',files=sibling.name,db=self.db))
+        doc=next(d for d in list_documents(db=self.db) if d['source']==target.name)
+        target.write_text('Alpha Beta Limited\nAnnual Report FY2026\nRevenue 30',encoding='utf8')
+        options=dict(db=self.db,semantic=False,vision='off',embed_model='test-embed',validation_ocr=False)
+        result=reingest_document(doc['id'],**options)
+        self.assertTrue(result['indexed'])
+        self.assertEqual(result['summary']['files'],1)
+        self.assertEqual(result['summary']['embedded_pages'],1)
+        current=next(pages('ALPHABETA',files=target.name,db=self.db))
+        self.assertIn('Revenue 30',current['body'])
+        self.assertTrue(indexed([current],self.db,'test-embed'))
+        same=next(pages('ALPHABETA',files=sibling.name,db=self.db))
+        self.assertEqual((same['page_id'],same['digest'],same['body']),(untouched['page_id'],untouched['digest'],untouched['body']))
+        self.assertTrue(indexed([same],self.db,'test-embed'))
+        updated=next(d for d in list_documents(db=self.db) if d['source']==target.name)
+        self.assertEqual(updated['status'],'correctable')
+        self.assertIn('Reporting period: FY2025 → FY2026',updated['changes'])
+        self.assertIn('Source file contents changed',updated['changes'])
+        self.assertEqual(updated['last_ingestion']['action'],'reingest')
+        self.assertEqual(updated['pages'],1)
+        self.assertEqual(delete_document(doc['id'],db=self.db)['pending'],0)
+        self.assertTrue(target.exists())
+        with open_index(self.db,'test-embed') as index:
+            self.assertFalse(index.collection.get(where={'source':target.name})['ids'])
+            self.assertTrue(index.collection.get(where={'source':sibling.name})['ids'])
+        self.assertEqual(self.ingest(),[(sibling.name,'cached')])
+        self.assertTrue(reingest_document(doc['id'],**options)['indexed'])
+        self.assertTrue(indexed(list(pages('ALPHABETA',files=target.name,db=self.db)),self.db,'test-embed'))
+
+    def test_reingest_rechecks_identity_without_bypassing_a_conflict(self):
+        target=self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        self.ingest()
+        doc=list_documents(db=self.db)[0]
+        target.write_text('Gamma Delta Limited\nAnnual Report FY2025\nRevenue 99',encoding='utf8')
+        result=reingest_document(doc['id'],db=self.db,semantic=False,vision='off',embed_model=None,validation_ocr=False)
+        self.assertFalse(result['indexed'])
+        self.assertEqual(result['status'],'conflict')
+        with self.assertRaises(LookupError):list(pages('ALPHABETA',db=self.db))
+
+    def test_legacy_file_actions_are_scoped_to_exact_selection(self):
+        original=self.write('Legacy.txt','Alpha Beta Limited\nAnnual Report FY2025')
+        self.ingest()
+        with closing(connect(self.db)) as con,con:
+            con.execute('DELETE FROM document_events')
+            con.execute('DELETE FROM document_reviews')
+        doc=list_documents(db=self.db)[0]
+        self.assertEqual(doc['status'],'legacy')
+        selection=dict(legacy_file_id=doc['legacy_file_id'],expected_path=doc['path'],expected_digest=doc['digest'],db=self.db)
+        with self.assertRaises(ValueError):delete_document(**{**selection,'expected_path':'wrong path'})
+        self.assertTrue(list(pages('ALPHABETA',db=self.db)))
+        self.assertEqual(delete_document(**selection)['status'],'deleted')
+        self.assertTrue(original.exists())
+        deleted=list_documents(db=self.db)[0]
+        self.assertEqual(deleted['status'],'deleted')
+        self.assertTrue(reingest_document(deleted['id'],db=self.db,semantic=False,vision='off',embed_model=None,validation_ocr=False)['indexed'])
 
     def test_legacy_audit_dry_run_and_apply(self):
         self.write('A.txt','Gamma Delta Limited\nAnnual Report FY2025\nRevenue 20')
@@ -262,7 +352,7 @@ class DocumentWebTests(unittest.IsolatedAsyncioTestCase):
         folder=self.root/'ALPHABETA_documents';folder.mkdir()
         (folder/'Report.txt').write_text('Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20',encoding='utf-8')
         self.db=self.root/'test.sqlite'
-        app=make_app(db=self.db,data_dir=self.root/'web',source_root=self.root,worker=False)
+        app=make_app(db=self.db,data_dir=self.root/'web',source_root=self.root,worker=False,defaults={'llm':False})
         self.http=TestClient(TestServer(app));await self.http.start_server();self.addAsyncCleanup(self.http.close)
         self.headers={'X-Query-Client':'local'}
 
@@ -278,6 +368,27 @@ class DocumentWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await response.json())['documents'][0]['status'],'excluded')
         history=await self.http.post('/api/documents/history',json={'id':doc['id']},headers=self.headers)
         self.assertEqual((await history.json())['result'][0]['action'],'exclude')
+
+    async def test_selected_file_reingest_delete_and_restore_from_gui(self):
+        scan=await self.http.post('/api/documents/scan',json={},headers=self.headers)
+        doc=(await scan.json())['documents'][0]
+        selection={'id':doc['id'],'expected_path':doc['path'],'expected_digest':doc['digest']}
+        forbidden=await self.http.post('/api/documents/reingest',json=selection)
+        self.assertEqual(forbidden.status,403)
+        bad=await self.http.post('/api/documents/reingest',json={**selection,'expected_path':'wrong path'},headers=self.headers)
+        self.assertEqual(bad.status,400)
+        response=await self.http.post('/api/documents/reingest',json=selection,headers=self.headers)
+        self.assertEqual(response.status,200,await response.text())
+        self.assertTrue((await response.json())['result']['indexed'])
+        response=await self.http.post('/api/documents/delete',json=selection,headers=self.headers)
+        self.assertEqual(response.status,200)
+        self.assertTrue(Path(doc['path']).exists())
+        response=await self.http.get('/api/documents')
+        deleted=(await response.json())['documents'][0]
+        self.assertEqual((deleted['status'],deleted['pages']),('deleted',0))
+        response=await self.http.post('/api/documents/reingest',json=selection,headers=self.headers)
+        self.assertEqual(response.status,200,await response.text())
+        self.assertTrue((await response.json())['result']['indexed'])
 
 
 if __name__=='__main__':

@@ -31,7 +31,7 @@ def _run_exhaustive(company="KVB", *, folder=None, files=None, fiscal_end=3,
                embed_model=EMBED, force=False, retries=1, strict=False, db=DATABASE,
                semantic=True, text_models=("gemma4:12b", TEXT), workers=2, context=16384,
                reuse_completed=False, page_numbers=None, vector_backend="chroma",
-               validate_identity=True, validation_model=None, validation_ocr=True, routes_out=None):
+               validate_identity=True, validation_model=None, validation_ocr=True, revalidate_identity=False, routes_out=None):
     """Run extraction, optional model review, page transcription and embeddings."""
     if vision not in {"auto", "selective", "all", "off"}:
         raise ValueError("Choose auto, all or off for vision.")
@@ -71,7 +71,7 @@ def _run_exhaustive(company="KVB", *, folder=None, files=None, fiscal_end=3,
     routes = []
     results = ingest(company, folder=folder, db=db, files=files, fiscal_end=fiscal_end,
                      force=force, unit_model=unit_model, validate_identity=validate_identity,
-                     validation_model=validation_model, validation_ocr=validation_ocr, routes=routes)
+                     validation_model=validation_model, validation_ocr=validation_ocr, revalidate_identity=revalidate_identity, routes=routes)
     if routes_out is not None:
         routes_out.extend(routes)
     summary = {"files": len(results), "updated": 0, "vision_pages": 0,
@@ -117,7 +117,7 @@ def run_ingest_batch(companies, *, folder=None, files=None, fiscal_end=3,
                      strategy="selective", output_tokens=2048, retry_output_tokens=4096,
                      max_side=1600, refresh_enrichment=False,
                      ocr_tessdata=None, visual_request_timeout=180,
-                     validate_identity=True, validation_model=None, validation_ocr=True):
+                     validate_identity=True, validation_model=None, validation_ocr=True, revalidate_identity=False):
     """Index a corpus, then process visual regions grouped by model, not file.
 
     Selective is the V3 default. Exhaustive retains the historical all-page
@@ -162,7 +162,7 @@ def run_ingest_batch(companies, *, folder=None, files=None, fiscal_end=3,
                 semantic=semantic, text_models=text_models, workers=workers, context=context,
                 reuse_completed=reuse_completed, page_numbers=page_numbers,
                 vector_backend=vector_backend, validate_identity=validate_identity,
-                validation_model=validation_model, validation_ocr=validation_ocr, routes_out=routes)
+                validation_model=validation_model, validation_ocr=validation_ocr, revalidate_identity=revalidate_identity, routes_out=routes)
             if embed_model:
                 results[company]["embedded_pages"] = embed_routes(routes,db,embed_model,vector_backend)
         return results[companies[0]] if len(companies) == 1 else results
@@ -203,7 +203,7 @@ def run_ingest_batch(companies, *, folder=None, files=None, fiscal_end=3,
         routes = []
         results = ingest(company, folder=folder, db=db, files=files, fiscal_end=year_end(company),
                          force=force, unit_model=unit_model, validate_identity=validate_identity,
-                         validation_model=validation_model, validation_ocr=validation_ocr, routes=routes)
+                         validation_model=validation_model, validation_ocr=validation_ocr, revalidate_identity=revalidate_identity, routes=routes)
         all_routes.extend(routes)
         for assigned, source, message in routes:
             selected.append((assigned, source))

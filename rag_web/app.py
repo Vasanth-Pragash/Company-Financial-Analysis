@@ -186,15 +186,12 @@ async def add_message(request):
     chat = get_chat(request)
     data = await read_json(request)
     question = data.get("question")
-    mode = data.get("mode","auto")
     if not isinstance(question,str) or not question.strip() or len(question)>12000:
         raise web.HTTPBadRequest(text="Enter a question of 1–12,000 characters.")
-    if mode not in {"auto","data","search","hybrid","full","vision"}:
-        raise web.HTTPBadRequest(text="Unknown query mode.")
-    if mode == "vision" and not request.app[DEFAULTS].get("vision_model"):
-        raise web.HTTPBadRequest(text="Configure a local vision model at startup before selecting vision mode.")
     try:
-        message_id = request.app[STORE].enqueue(chat["id"],question.strip(),{"mode":mode})
+        # The query planner decides the research strategy from the question.
+        # Ignore obsolete mode fields sent by older browser sessions.
+        message_id = request.app[STORE].enqueue(chat["id"],question.strip(),{})
     except (ValueError,LookupError) as error:
         raise web.HTTPConflict(text=str(error))
     return web.json_response({"id":message_id},status=202)
@@ -264,6 +261,17 @@ async def document_list(request):
     return web.json_response({'documents':rows})
 
 
+def document_ingestion_options(defaults):
+    """Use the normal selective ingestion policy, not chat retrieval settings."""
+    enabled = defaults.get('llm',True)
+    options = {'semantic':enabled,'vision':'auto' if enabled else 'off',
+               'embed_model':defaults.get('embed_model') if enabled else None,
+               'vector_backend':defaults.get('vector_backend','chroma')}
+    if defaults.get('vision_model'):
+        options['vision_models']=[defaults['vision_model']]
+    return options
+
+
 async def document_action(request):
     """Only fixed operations over known document IDs, not arbitrary files or shell commands."""
     data = await read_json(request)
@@ -284,10 +292,25 @@ async def document_action(request):
                 return web.json_response({'audit':result,'applied':applied})
             if action=='cleanup':
                 return web.json_response(await asyncio.to_thread(documents.cleanup_document_vectors,db=db))
+            if action in {'reingest','delete'}:
+                # The file reference comes from the server's listing. The path
+                # and digest are comparisons only, never filesystem arguments.
+                selection={key:data[key] for key in ('legacy_file_id','expected_path','expected_digest') if key in data}
+                operation=documents.reingest_document if action=='reingest' else documents.delete_document
+                options=document_ingestion_options(request.app[DEFAULTS]) if action=='reingest' else {}
+                task=asyncio.create_task(asyncio.to_thread(operation,data.get('id'),db=db,**selection,**options))
+                try:
+                    result=await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # Do not release the shared index lock while a disconnected
+                    # browser's thread is still processing a file.
+                    await asyncio.gather(task,return_exceptions=True)
+                    raise
+                return web.json_response({'result':result})
             doc_id=data.get('id')
             if type(doc_id) is not int or doc_id<1:
                 raise ValueError('Select a validated document first.')
-            operations={'exclude':documents.exclude_document,'delete':documents.delete_document,
+            operations={'exclude':documents.exclude_document,
                         'restore':documents.restore_document,'approve':documents.approve_document,
                         'history':documents.document_history}
             if action not in operations:
@@ -301,10 +324,18 @@ async def document_action(request):
                         options[key]=data[key]
                 if 'fiscal_end' in data:
                     options['fiscal_end']=data['fiscal_end']
+                for key in ('expected_path','expected_digest'):
+                    if key in data:
+                        options[key]=data[key]
             result=await asyncio.to_thread(operations[action],doc_id,db=db,**options)
             return web.json_response({'result':result})
         except (ValueError,TypeError,LookupError,OSError) as error:
             raise web.HTTPBadRequest(text=str(error))
+        except Exception as error:
+            if action!='reingest':
+                raise
+            LOG.exception('Selected document ingestion failed')
+            raise web.HTTPServiceUnavailable(text=f'Re-ingestion could not complete: {error}')
 
 
 def make_app(*, db=DATABASE, data_dir=ROOT/"web_data", defaults=None, worker=True, source_root=ROOT):

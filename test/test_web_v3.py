@@ -19,9 +19,27 @@ from rag_web.backup import BackupError, make_backup, read_backup, restore_backup
 from rag_web.context import resolve_question
 from rag_web.presentation import build_charts, markdown_html, references, source_image
 from rag_web.storage import ChatStore
+from rag_web.worker import run_job
 
 
 class WebStorageTests(unittest.TestCase):
+    def test_old_queued_mode_does_not_override_automatic_research(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            store = ChatStore(folder/"chat.sqlite")
+            chat = store.create()
+            question = "Explain the drivers of ALPHA's profitability."
+            message_id = store.enqueue(chat["id"],question,{"mode":"vision"})
+            answer = Mock(return_value="Research answer")
+            run_job(store,store.claim(),folder/"financial.sqlite",folder,
+                    defaults={"vision_model":"local-vision","model":"local-text"},answer=answer)
+            self.assertEqual(answer.call_args.args,(question,))
+            options = answer.call_args.kwargs
+            self.assertEqual(options["mode"],"auto")
+            self.assertEqual(options["model"],"local-text")
+            self.assertEqual(options["fallback_vision_model"],"local-vision")
+            self.assertEqual(store.message(message_id)["status"],"complete")
+
     def test_chat_isolation_queue_recovery_and_cascade(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/"chat.sqlite"
@@ -90,8 +108,8 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         self.temp.cleanup()
 
-    async def send(self,chat,question):
-        response = await self.client.post(f"/api/chats/{chat}/messages",json={"question":question,"mode":"data"})
+    async def send(self,chat,question,**legacy_settings):
+        response = await self.client.post(f"/api/chats/{chat}/messages",json={"question":question,**legacy_settings})
         self.assertEqual(response.status,202)
         message_id = (await response.json())["id"]
         for _ in range(120):
@@ -111,14 +129,17 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Vasanth Pragash",page)
         self.assertIn("https://github.com/Vasanth-Pragash/Company-Financial-Analysis",page)
         self.assertIn("Chat and data storage is not guaranteed",page)
-        # The native disclosure keeps the workflow guidance available without
-        # adding JavaScript or expanding the dialog by default.
-        self.assertIn('<details class="documents-guide" id="documents-guide">',page)
-        self.assertIn("Help &amp; recommended workflow",page)
-        for option in ("Scan source folders", "Preview legacy audit", "Apply legacy audit",
-                       "Retry vector cleanup", "Local model fallback"):
-            self.assertIn(f"<dt>{option}</dt>",page)
-        self.assertIn("Leave unchecked by default",page)
+        self.assertNotIn('id="mode"',page)
+        script = await (await self.client.get("/static/app.js")).text()
+        self.assertNotIn('$("mode")',script)
+        # Only file-level controls are exposed; the old maintenance toolbar
+        # and guidance panel must not return to the simplified workspace.
+        for control in ('documents-scan','documents-audit','documents-apply','documents-cleanup','documents-model','documents-guide'):
+            self.assertNotIn(f'id="{control}"',page)
+        self.assertIn('Changes detected',page)
+        self.assertIn('Re-ingest file',script)
+        self.assertIn('Delete data & embeddings',script)
+        self.assertIn('document-row-change',script)
         chat = await (await self.client.post("/api/chats")).json()
         first = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26")
         self.assertIn("<table>",first["html"])
@@ -138,6 +159,14 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deleted.status,200)
         self.assertEqual((await self.client.get(f"/api/messages/{first['id']}")).status,404)
         self.assertTrue(self.db.is_file())
+
+    async def test_legacy_research_selection_is_ignored(self):
+        chat = await (await self.client.post("/api/chats")).json()
+        # Even a stale client's vision selection must not prevent a direct
+        # structured lookup when no vision model is configured.
+        answer = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26",mode="vision")
+        self.assertEqual(answer["charts"][0]["series"][0]["values"],[4.0,3.0])
+        self.assertEqual(len(answer["sources"]),2)
 
     async def test_context_model_rewrite_and_safety(self):
         history = [{"role":"user","content":"What drove ALPHA's margins?","status":"complete","standalone":""},

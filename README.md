@@ -75,10 +75,11 @@ financial index is reused; no re-ingestion is necessary):
 
 Open **http://127.0.0.1:8765** in your PC's browser. Keep the terminal running;
 press Ctrl+C to stop the service. In PyCharm, running `query_web.py` with the
-project `.venv` interpreter is equivalent. Start Ollama for narrative and
-hybrid research. The **Structured data** mode can retrieve indexed financial
-cells without model generation, although a complex follow-up may still use the
-local model to resolve its context.
+project `.venv` interpreter is equivalent. Ask naturally: the chat automatically
+uses structured data, calculations, targeted source research or evidence recovery
+according to the question. Start Ollama for model-assisted planning, narrative
+research and semantic retrieval. Verified structured lookups may need no model
+generation. The Python API retains explicit modes for diagnostics and testing.
 
 - Start, reopen, search, rename or delete conversations. Complete messages are
   recorded in `web_data/conversations.sqlite`, separate from the financial index.
@@ -430,8 +431,8 @@ For a shared drop folder, create `Incoming_documents` alongside the company fold
 
 ### GUI
 
-Restart `python query_web.py` and open **Manage documents** in the sidebar. Use **Scan source folders** to discover files, optionally select local model fallback, or **Preview legacy audit** to review existing evidence before applying it. Search/filter by company, filename, issuer and status; inspect the identifying quotation and period evidence; approve, correct, exclude, restore, delete, or view audit history. Saved chat answers citing excluded, deleted, revised or corrected documents show a source-review warning; regenerate research and previously exported workbooks. Historical files outside the app are not rewritten.
+Restart `python query_web.py` and open **Manage documents** in the sidebar. Search or filter documents and select a file to **Re-ingest file** or **Delete data & embeddings**. Re-ingestion uses the selective ingestion pipeline for that exact file, including identity validation, extraction, enrichment and embedding of changed evidence; the GUI's no-LLM configuration uses native-only processing. The list and selected file highlight content-derived metadata corrections and validation changes. For flagged files only, expand **Correct metadata** to confirm the exact source edition. Saved chat answers citing excluded, deleted, revised or corrected documents show a source-review warning; regenerate research and previously exported workbooks. Historical files outside the app are not rewritten. Source scans, legacy audits and other maintenance operations remain available in Python.
 
-Document operations are serialized with the GUI query worker. Stop a separate notebook ingestion or query process before destructive maintenance. Chroma is a derived store, so a failed physical deletion is recorded for retry and does not allow stale vectors back into retrieval. Logical deletion is not forensic disk erasure and does not promise immediate SQLite/HNSW disk-space compaction. Retain your own backups before applying a broad audit or deleting indexed evidence.
+Document operations are serialized with the GUI query worker. Stop a separate notebook ingestion or query process before destructive maintenance. Chroma is a derived store, so a failed physical deletion is recorded for retry from the selected file and does not allow stale vectors back into retrieval. Deleting indexed data keeps the original source and a tombstone, which blocks automatic re-import until an explicit re-ingestion or restoration. Logical deletion is not forensic disk erasure and does not promise immediate SQLite/HNSW disk-space compaction. Retain your own backups before applying a broad audit or deleting indexed evidence.
 
 Only for synthetic examples with explicitly trusted inputs (never for ordinary client data), `run_ingest(..., validate_identity=False)` bypasses classification. It does not override an explicit exclusion or deletion tombstone.

@@ -300,7 +300,7 @@ async function submit(event) {
     if(!chat)chat=await api("/api/chats","POST",{});
     if(selection!==state.selection){loadChats();return;}
     state.chat=chat;localStorage.setItem("query-v3-active-chat",chat.id);
-    await api("/api/chats/"+chat.id+"/messages","POST",{question,mode:$("mode").value});
+    await api("/api/chats/"+chat.id+"/messages","POST",{question});
     if(selection!==state.selection){loadChats();return;}
     $("question").value="";
     const data=await api("/api/chats/"+chat.id+"/messages");
@@ -397,9 +397,6 @@ function buildSuggestions(companies) {
 async function loadInfo() {
   try {
     const info=await api("/api/info");state.companies=info.companies;$("model").textContent=info.model;
-    if(info.vision_model && !$("mode").querySelector('option[value="vision"]')) {
-      const option=el("option","","Vision research");option.value="vision";$("mode").append(option);
-    }
     $("signal").classList.toggle("ready",info.available);
     $("index-status").textContent=info.available?"Financial index ready":"No indexed documents";
     $("index-count").textContent=info.available?info.companies.length+" companies · "+info.files+" documents":"Run ingest_v3 to index reports.";
@@ -425,11 +422,11 @@ buildSuggestions([]);loadInfo();loadChats();
 const previous=localStorage.getItem("query-v3-active-chat");if(previous)openChat(previous);else setView();
 
 
-// Document management keeps all file operations on the local server. Original
-// reports are never modified by these controls.
+// Document management acts on one server-owned file at a time. Original files
+// are never modified by these controls.
 const docsState={rows:[], selected:null, busy:false};
-const activeDocStates=new Set(["verified","correctable","approved","trusted"]);
-const reviewDocStates=new Set(["uncertain","conflict","duplicate","possible_duplicate","correctable","legacy","trusted","missing","error"]);
+const reviewDocStates=new Set(["uncertain","conflict","duplicate","possible_duplicate","legacy","trusted","missing","error"]);
+const docLabels={verified:"Verified",correctable:"Corrected",approved:"Approved",trusted:"Not validated",legacy:"Not validated",uncertain:"Needs review",conflict:"Company conflict",duplicate:"Duplicate",possible_duplicate:"Possible duplicate",missing:"Missing original",error:"Indexing error",excluded:"Excluded",deleted:"Deleted"};
 function documentStatus(text){$("documents-status").textContent=text;}
 function documentBusy(busy){
   docsState.busy=busy;
@@ -439,82 +436,120 @@ function visibleDocuments(){
   const filter=$("documents-filter").value, term=$("documents-search").value.trim().toLowerCase();
   return docsState.rows.filter(d=>{
     const m=d.metadata||{};
-    const status=filter==="all" || (filter==="review"?reviewDocStates.has(d.status):filter==="active"?activeDocStates.has(d.status):d.status===filter);
-    return status && (!term || [d.source,d.path,d.assigned_company,d.expected_company,m.issuer].some(v=>String(v||"").toLowerCase().includes(term)));
+    const matches=filter==="all" || (filter==="review"?reviewDocStates.has(d.status):filter==="active"?d.indexed:filter==="changed"?!!d.changes?.length:d.status===filter);
+    return matches && (!term || [d.source,d.path,d.assigned_company,d.expected_company,m.issuer,...(d.changes||[])].some(v=>String(v||"").toLowerCase().includes(term)));
   });
 }
-function docBadge(status){return el("span","doc-badge doc-"+status,status.replaceAll("_"," "));}
+function docBadge(status){return el("span","doc-badge doc-"+status,docLabels[status]||status.replaceAll("_"," "));}
+function documentSelection(d){
+  return {...(d.id?{id:d.id}:{legacy_file_id:d.legacy_file_id}),expected_path:d.path,expected_digest:d.digest};
+}
+function ingestionWarning(d){
+  const last=d.last_ingestion;
+  if(last?.action==="reingest_failed")return "Last re-ingestion failed";
+  if(last?.action==="reingest"&&(last.summary?.semantic_failures||last.summary?.vision_failures))return "Some pages require review";
+  return "";
+}
 function renderDocumentList(){
   const list=$("documents-list"), rows=visibleDocuments();list.replaceChildren();
-  const summary=el("div","document-list-summary",`${rows.length} of ${docsState.rows.length} documents`);list.append(summary);
-  if(!rows.length){list.append(el("p","document-empty","No matching documents. Scan source folders to find new files."));return;}
+  const changed=rows.filter(d=>d.changes?.length).length;
+  list.append(el("div","document-list-summary",`${rows.length} of ${docsState.rows.length} documents${changed?` · ${changed} with changes`:""}`));
+  if(!rows.length){list.append(el("p","document-empty","No matching documents."));return;}
   for(const d of rows){
-    const button=el("button","document-row"+(docsState.selected===d.path?" selected":""));button.type="button";
+    const changes=d.changes||[], button=el("button","document-row"+(docsState.selected===d.path?" selected":"")+(changes.length?" document-row-changed":""));button.type="button";
+    button.setAttribute("aria-pressed",String(docsState.selected===d.path));
     const top=el("div","document-row-top");top.append(el("strong","",d.source),docBadge(d.status));
-    button.append(top,el("span","document-row-meta",`${d.assigned_company} | ${d.metadata?.reporting_period||"Period unconfirmed"} | ${d.indexed?"Indexed":"Not available to queries"}`));
+    button.append(top,el("span","document-row-meta",`${d.assigned_company} · ${d.metadata?.reporting_period||"Period unconfirmed"} · ${d.indexed?`${d.pages} indexed pages`:"Not available to queries"}`));
+    if(changes.length)button.append(el("span","document-row-change",`${changes[0]}${changes.length>1?` (+${changes.length-1} more)`:""}`));
+    if(d.cleanup_pending)button.append(el("span","document-row-change","Embedding deletion pending"));
+    else if(reviewDocStates.has(d.status)&&d.metadata?.issues?.length)button.append(el("span","document-row-issue",d.metadata.issues[0]));
+    if(ingestionWarning(d))button.append(el("span","document-row-issue",ingestionWarning(d)));
     button.onclick=()=>{docsState.selected=d.path;renderDocumentList();renderDocumentDetail(d);};list.append(button);
   }
 }
-function documentField(label,value){const line=el("div","document-field");line.append(el("span","",label),el("strong","",value||"Unconfirmed"));return line;}
+function documentField(label,value){const line=el("div","document-field");line.append(el("span","",label),el("strong","",value??"Unconfirmed"));return line;}
 function docInput(label,value,type="text"){
   const wrap=el("label","doc-form-field",label), input=el("input");input.type=type;input.value=value??"";wrap.append(input);return [wrap,input];
 }
+function documentActions(d){
+  const actions=el("div","document-detail-actions"), selection=documentSelection(d);
+  const reingest=el("button","primary","Re-ingest file");reingest.type="button";
+  reingest.onclick=()=>{if(confirm(`Re-ingest ${d.source}? This will revalidate and rebuild the selected file. Stop any running notebook ingestion first.`))runDocumentAction("reingest",selection,d.source);};
+  actions.append(reingest);
+  if(d.status!=="deleted"||d.cleanup_pending){
+    const remove=el("button","secondary danger-text",d.status==="deleted"?"Retry deletion":"Delete data & embeddings");remove.type="button";
+    remove.onclick=()=>{if(confirm(`Delete all indexed data and embeddings for ${d.source}? The original file and prior chat answers remain. The file will not be re-indexed until you explicitly re-ingest it. Stop any running notebook ingestion first.`))runDocumentAction("delete",selection,d.source);};
+    actions.append(remove);
+  }
+  return actions;
+}
+function documentEvidence(d){
+  const m=d.metadata||{}, box=el("details","document-evidence"), summary=el("summary","","Validation evidence");box.append(summary);
+  if(m.evidence)box.append(el("blockquote","document-quote",m.evidence));
+  if(m.period_evidence)box.append(documentField("Period evidence",m.period_evidence));
+  if(m.identifiers){const values=Object.entries(m.identifiers).filter(([,v])=>v?.length).map(([k,v])=>k.toUpperCase()+": "+v.join(", "));if(values.length)box.append(documentField("Printed identifiers",values.join(" | ")));}
+  if(m.model_suggestion)box.append(documentField("Unconfirmed suggestion",Object.entries(m.model_suggestion).map(([k,v])=>`${k}: ${v}`).join(" | ")));
+  return box.childElementCount>1?box:null;
+}
+function documentCorrection(d){
+  // Manual confirmation remains available only for genuinely flagged files.
+  // It is not part of the normal two-action workflow.
+  if(!d.id||!["uncertain","conflict","duplicate","possible_duplicate","correctable"].includes(d.status))return null;
+  const m=d.metadata||{}, box=el("details","document-evidence"), form=el("div","document-form");box.append(el("summary","","Correct metadata"),form);
+  const [companyWrap,company]=docInput("Company identifier",d.assigned_company),[periodWrap,period]=docInput("Fiscal reporting period",m.reporting_period||""),[endWrap,end]=docInput("Fiscal year-end month",d.fiscal_end,"number");end.min=1;end.max=12;period.placeholder="e.g. Q1 FY2026";
+  const typeWrap=el("label","doc-form-field","Document type"), type=el("select");for(const value of ["document","annual report","presentation","transcript","results"]){const option=el("option","",value);option.value=value;type.append(option);}type.value=m.document_type||"document";typeWrap.append(type);
+  const approve=el("button","secondary","Confirm metadata");approve.type="button";
+  approve.onclick=()=>{if(confirm("Confirm these identifiers for this exact file edition? The selected file may need re-ingestion."))runDocumentAction("approve",{...documentSelection(d),company:company.value,reporting_period:period.value,document_type:type.value,fiscal_end:Number(end.value)},d.source);};
+  form.append(companyWrap,typeWrap,periodWrap,endWrap,approve);return box;
+}
+function lastIngestionText(item){
+  const when=new Date(item.created).toLocaleString(), summary=item.summary;
+  if(item.action==="native_indexed")return `${when} · ${summary}`;
+  if(item.action==="reingest_failed")return `${when} · Re-ingestion failed: ${summary}`;
+  const failures=summary.semantic_failures||summary.vision_failures||0;
+  return `${when} · ${summary.files?"Re-ingested":"Not indexed"}${summary.files?` · ${summary.embedded_pages??0} pages newly embedded`:""}${failures?` · ${failures} page failures`:""}`;
+}
 function renderDocumentDetail(d){
   const detail=$("document-detail");detail.replaceChildren();const m=d.metadata||{};
-  const heading=el("div","document-detail-head");heading.append(el("h3","",d.source),docBadge(d.status));detail.append(heading);
-  detail.append(documentField("Original location",d.path),documentField("Expected company",d.expected_company),documentField("Assigned company",d.assigned_company),documentField("Detected issuer",m.issuer),documentField("Document type",m.document_type),documentField("Reporting period",m.reporting_period),documentField("Derived period end",m.reporting_period_end),documentField("Index access",d.indexed?"Available to queries":"Not available to queries"));
-  if(m.evidence)detail.append(el("h4","","Source evidence"),el("blockquote","document-quote",m.evidence));
-  if(m.period_evidence)detail.append(documentField("Period evidence",m.period_evidence));
-  if(m.issues?.length){const ul=el("ul","document-issues");for(const issue of m.issues)ul.append(el("li","",issue));detail.append(ul);}
-  if(m.identifiers){const values=Object.entries(m.identifiers).filter(([,v])=>v?.length).map(([k,v])=>k.toUpperCase()+": "+v.join(", "));if(values.length)detail.append(documentField("Printed identifiers",values.join(" | ")));}
-  if(m.model_suggestion){detail.append(el("h4","","Unconfirmed model suggestion"),el("p","",Object.entries(m.model_suggestion).map(([k,v])=>`${k}: ${v}`).join(" | ")));}
-  if(!d.id){detail.append(el("p","documents-hint","Legacy source. Apply the legacy audit to enable management actions."));return;}
-  if(!["excluded","deleted"].includes(d.status)){
-    const form=el("div","document-form");form.append(el("h4","","Confirm or correct metadata"));
-    const [companyWrap,company]=docInput("Company identifier",d.assigned_company),[periodWrap,period]=docInput("Fiscal reporting period",m.reporting_period||""),[endWrap,end]=docInput("Fiscal year-end month",d.fiscal_end,"number");end.min=1;end.max=12;period.placeholder="e.g. Q1 FY2026 (or leave blank)";
-    const typeWrap=el("label","doc-form-field","Document type"), type=el("select");for(const value of ["document","annual report","presentation","transcript","results"]){const option=el("option","",value);option.value=value;type.append(option);}type.value=m.document_type||"document";typeWrap.append(type);
-    const approve=el("button","primary","Confirm metadata");approve.onclick=()=>{if(confirm("Confirm these identifiers for this exact file edition? Existing company-dependent model evidence may be cleared and rebuilt on the next ingestion."))runDocumentAction("approve",{id:d.id,company:company.value,reporting_period:period.value,document_type:type.value,fiscal_end:Number(end.value)});};form.append(companyWrap,typeWrap,periodWrap,endWrap,approve);detail.append(form);
+  const heading=el("div","document-detail-head");heading.append(el("h3","",d.source),docBadge(d.status));detail.append(heading,documentActions(d));
+  if(d.changes?.length){
+    const box=el("div","document-changes"), list=el("ul");box.append(el("strong","","Changes detected"),list);
+    for(const change of d.changes)list.append(el("li","",change));detail.append(box);
   }
-  const actions=el("div","document-detail-actions");
-  for(const [action,label,message] of [
-    ...(d.status==="excluded"||d.status==="deleted"?[["restore","Restore / revalidate","Revalidate this original document? It may need to be ingested again."]]:[["exclude","Exclude from queries","Exclude this document? The extracted data is kept but cannot be queried."]]),
-    ...(d.status!=="deleted"?[["delete","Delete indexed data","Permanently remove indexed pages, facts and associated embeddings? The original document remains on disk and will not automatically re-ingest."]]:[]),
-    ["history","View audit history",""]]){
-    const button=el("button",action==="delete"?"secondary danger-text":"secondary",label);
-    button.onclick=()=>{if(!message || confirm(message))runDocumentAction(action,{id:d.id});};actions.append(button);
+  if(d.cleanup_pending)detail.append(el("p","document-warning","Embedding deletion is pending."));
+  if(m.issues?.length&&d.status!=="deleted"){
+    const list=el("ul","document-issues");for(const issue of m.issues)list.append(el("li","",issue));detail.append(list);
   }
-  detail.append(actions);
+  detail.append(documentField("Company",d.assigned_company),documentField("Detected issuer",m.issuer||"Unconfirmed"),documentField("Document type",m.document_type||"Unconfirmed"),documentField("Reporting period",m.reporting_period||"Unconfirmed"),documentField("Indexed pages",String(d.pages??0)),documentField("Index access",d.indexed?"Available to queries":"Not available to queries"),documentField("Original location",d.path));
+  if(d.last_ingestion)detail.append(documentField("Last ingestion",lastIngestionText(d.last_ingestion)));
+  const evidence=documentEvidence(d), correction=documentCorrection(d);if(evidence)detail.append(evidence);if(correction)detail.append(correction);
 }
 async function refreshDocuments(){
   const data=await api("/api/documents");docsState.rows=data.documents;renderDocumentList();
   const current=docsState.rows.find(d=>d.path===docsState.selected);
-  if(current)renderDocumentDetail(current);else $("document-detail").replaceChildren(el("p","","Select a document to see its evidence and actions."));
+  if(current)renderDocumentDetail(current);else $("document-detail").replaceChildren(el("p","","Select a document to view its details."));
 }
-async function runDocumentAction(action,data={}){
-  if(docsState.busy)return;documentBusy(true);documentStatus(action==="scan"?"Scanning document headers; uncertain reports may need OCR…":"Working on document index…");
+async function runDocumentAction(action,data,source){
+  if(docsState.busy)return;documentBusy(true);
+  documentStatus(action==="reingest"?`Re-ingesting ${source}… this may take several minutes.`:action==="delete"?`Deleting indexed data for ${source}…`:"Saving metadata…");
   try{
-    const result=await api("/api/documents/"+action,"POST",data);
-    if(action==="audit"&&!result.applied){
-      const counts={};for(const row of result.audit)counts[row.status]=(counts[row.status]||0)+1;
-      const detail=$("document-detail");detail.replaceChildren(el("h3","","Audit preview — no changes made"),el("p","",Object.entries(counts).map(([k,v])=>`${v} ${k}`).join(" | ")||"No indexed sources"));
-      for(const row of result.audit.filter(r=>! ["verified","approved"].includes(r.status))){detail.append(documentField(row.source,`${row.status}: ${(row.issues||[]).join("; ")}`));}
-      documentStatus("Preview completed. Apply the audit to enforce its review decisions.");
-    }else if(action==="history"){
-      const detail=$("document-detail"),history=el("div","document-history");history.append(el("h4","","Audit history"));
-      for(const item of result.result)history.append(el("p","",`${item.created} | ${item.action} | ${item.details}`));detail.append(history);documentStatus("History loaded.");
-    }else{
-      await refreshDocuments();await loadInfo();
-      const pending=result.result?.pending??result.result?.vector_cleanup?.pending??result.pending??0;
-      documentStatus(pending?`Completed. ${pending} vector deletion(s) pending; retry cleanup. Excluded evidence is blocked from queries.`:action==="approve"?"Metadata confirmed. Run ingestion for any pending extraction or embeddings.":"Document operation completed.");
-      if(state.chat)openChat(state.chat.id);
-    }
-  }catch(error){documentStatus(error.message);}finally{documentBusy(false);}
+    const result=(await api("/api/documents/"+action,"POST",data)).result;
+    await refreshDocuments();await loadInfo();
+    if(action==="reingest"){
+      const failures=result.summary?.semantic_failures||result.summary?.vision_failures||0;
+      documentStatus(result.indexed&&result.summary?.files?`Re-ingestion completed for ${source}.${failures?` ${failures} page(s) require review.`:""}`: `File is not available to queries: ${(result.issues||[]).join("; ")||docLabels[result.status]||result.status}.`);
+    }else if(action==="delete"){
+      documentStatus(result.pending?"Indexed data deleted; some embedding cleanup remains pending.":"Indexed data and embeddings deleted. Original file retained.");
+    }else documentStatus("Metadata confirmed. Re-ingest the file to update its index.");
+    if(state.chat)openChat(state.chat.id);
+  }catch(error){
+    // A native checkpoint may have been saved before a later model failure.
+    // Show the actual current file state rather than an outdated status.
+    try{await refreshDocuments();await loadInfo();}catch{}
+    documentStatus(error.message);
+  }finally{documentBusy(false);}
 }
 $("documents-open").onclick=async()=>{sidebar(false);$("documents-dialog").showModal();documentStatus("Loading documents…");try{await refreshDocuments();documentStatus("");}catch(error){documentStatus(error.message);}};
 $("documents-close").onclick=()=>$("documents-dialog").close();
 $("documents-dialog").addEventListener("cancel",e=>{if(docsState.busy)e.preventDefault();});
 $("documents-search").oninput=renderDocumentList;$("documents-filter").onchange=renderDocumentList;
-$("documents-scan").onclick=()=>runDocumentAction("scan",{model_fallback:$("documents-model").checked,refresh:true});
-$("documents-audit").onclick=()=>runDocumentAction("audit",{apply:false});
-$("documents-apply").onclick=()=>{if(confirm("Apply the legacy audit? Conflicting, duplicate and uncertain indexed sources will be hidden from new queries."))runDocumentAction("audit",{apply:true});};
-$("documents-cleanup").onclick=()=>runDocumentAction("cleanup");

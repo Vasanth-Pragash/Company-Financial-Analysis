@@ -34,7 +34,7 @@ def ask(question, company=None, **options):
 from .excel import inspect_dcf_template, read_template_range, export_evidence_to_workbook, ask_about_model_assumption
 
 from .document_manager import (list_documents, validate_documents, audit_documents, approve_document,
-    reclassify_document, exclude_document, restore_document, delete_document, document_history, cleanup_document_vectors)
+    reclassify_document, exclude_document, restore_document, delete_document, reingest_document, document_history, cleanup_document_vectors)
 
 
 # Former module names remain valid for existing notebooks and integrations.
