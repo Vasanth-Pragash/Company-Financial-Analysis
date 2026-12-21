@@ -8,7 +8,9 @@ import unittest
 import zipfile
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import Mock
+from test import model_response
+from rag_v3.query_plan import PlanningError
+from unittest.mock import Mock, patch
 
 import pandas as pd
 from aiohttp.test_utils import TestClient, TestServer
@@ -100,7 +102,30 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
             (folder/f"{company} Investor Presentation Q2 FY26.csv").write_text(
                 f"Metric,Q1 FY26,Q2 FY26\nNIM (%),{values}",encoding="utf-8")
             ingest(company,folder=folder,db=self.db, validate_identity=False)
-        self.app = make_app(db=self.db,data_dir=self.folder/"chat",defaults={"llm":False})
+        # Simulate model-selected plans for this fixed web-test corpus.
+        self.planner = Mock()
+        def plan(**kwargs):
+            question = json.loads(kwargs["messages"][-1]["content"])["question"]
+            return model_response(["ALPHA","BETA"] if "BETA" in question else ["ALPHA"],
+                                  ["nim"],export="Excel" in question)
+        self.planner.chat.side_effect = plan
+        self.context_model = Mock()
+        def rewrite(**kwargs):
+            payload = json.loads(kwargs["messages"][-1]["content"])
+            question = payload["latest_question"]
+            if question == "What about Q2 FY26?":
+                previous = next((m["content"] for m in reversed(payload["history"]) if m["role"]=="assistant"),"")
+                question = "NIM for ALPHA" + (" and BETA" if "BETA" in previous else "") + " Q2 FY26"
+            return {"message":{"content":json.dumps({"question":question,"clarification":""})}}
+        self.context_model.chat.side_effect = rewrite
+        for target, model in [("rag_v3.search.client",self.planner),("rag_web.context.client",self.context_model)]:
+            mock = patch(target,return_value=model)
+            mock.start()
+            self.addCleanup(mock.stop)
+        mock = patch("rag_v3.retrieval.client",side_effect=ConnectionError)
+        mock.start()
+        self.addCleanup(mock.stop)
+        self.app = make_app(db=self.db,data_dir=self.folder/"chat")
         self.client = TestClient(TestServer(self.app),headers={"X-Query-Client":"local"})
         await self.client.start_server()
 
@@ -167,7 +192,7 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         chat = await (await self.client.post("/api/chats")).json()
         # Even a stale client's vision selection must not prevent a direct
         # structured lookup when no vision model is configured.
-        answer = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26",mode="vision")
+        answer = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26",mode="vision",llm=False)
         self.assertEqual(answer["charts"][0]["series"][0]["values"],[4.0,3.0])
         self.assertEqual(len(answer["sources"]),2)
 
@@ -180,9 +205,23 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ALPHA",question)
         self.assertEqual(clarification,"")
         api.chat.return_value={"message":{"content":'{"question":"NIM for BETA in FY2025","clarification":""}'}}
-        question, clarification = resolve_question("Why did ALPHA NIM change in Q2 FY26?",history,db=self.db,model="test",api=api)
-        self.assertEqual(question,"Why did ALPHA NIM change in Q2 FY26?")
-        self.assertEqual(clarification,"")
+        with self.assertRaises(PlanningError):
+            resolve_question("Why did ALPHA NIM change in Q2 FY26?",history,db=self.db,model="test",api=api)
+
+    async def test_unavailable_model_stops_query_without_sources(self):
+        self.planner.chat.side_effect = ConnectionError("Ollama unavailable")
+        chat = await (await self.client.post("/api/chats")).json()
+        response = await self.client.post(f"/api/chats/{chat['id']}/messages",json={"question":"NIM for ALPHA Q2 FY26"})
+        message_id = (await response.json())["id"]
+        for _ in range(120):
+            message = await (await self.client.get(f"/api/messages/{message_id}")).json()
+            if message["status"] not in {"queued","running"}:
+                self.assertEqual(message["status"],"error")
+                self.assertIn("No query was executed",message["content"])
+                self.assertFalse(message.get("sources"))
+                return
+            await asyncio.sleep(.1)
+        self.fail("Query did not finish")
 
     async def test_cross_origin_rejected(self):
         response = await self.client.post("/api/chats",headers={"Origin":"https://untrusted.example"})

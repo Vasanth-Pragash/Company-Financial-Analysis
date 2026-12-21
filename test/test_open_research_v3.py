@@ -11,6 +11,8 @@ from rag_v3.reader import compact_evidence, reference
 from rag_v3.research_evidence import business_breakdown, estimate_tokens, token_batches
 from rag_v3.retrieval import tasks_for
 from rag_v3.store import DATABASE, ROOT
+from rag_v3.query_plan import PlanningError
+from test import model_response, planned_call
 
 
 QUESTION = ("What are the alpha drivers for the Aurobindo pharma company?\n"
@@ -38,8 +40,8 @@ class OpenResearchTests(unittest.TestCase):
         api = Mock()
         api.chat.return_value = {"message": {"content": json.dumps({
             "companies": ["OMEGA"],
-            "metrics": ["alpha drivers", "productline", "process", "formulation", "risks"],
-            "sub_questions": ["factory growth strategy", "segment sales breakdown", "valuation risk"],
+            "reported_metrics": [],
+            "research_questions": ["factory growth strategy", "segment sales breakdown", "valuation risk"],
         })}}
         plan = plan_question(self.question, db=self.db, llm=True, api=api)
         self.assertEqual(plan.metrics, [])
@@ -48,8 +50,10 @@ class OpenResearchTests(unittest.TestCase):
         self.assertEqual(len(tasks_for(plan)), 3)
         self.assertIn("segment sales breakdown", " ".join(f.query for f in plan.research_facets))
 
-    def test_no_model_returns_evidence_not_fake_metric_table(self):
-        text = answer_question(self.question, db=self.db, llm=False, show_retrieval=False)
+    def test_reader_failure_preserves_evidence_after_model_planning(self):
+        with self.assertRaises(PlanningError):
+            answer_question(self.question, db=self.db, llm=False, show_retrieval=False)
+        text = planned_call(answer_question,self.question,model_response(["OMEGA"],research=self.question.splitlines()),db=self.db,show_retrieval=False)
         self.assertIn("Source-grounded research brief", text)
         self.assertIn("OMEGA Earnings Call Q2 FY26.txt", text)
         self.assertIn("production line", text)
@@ -60,7 +64,7 @@ class OpenResearchTests(unittest.TestCase):
     @patch("rag_v3.query.read_evidence")
     @patch("rag_v3.search.client")
     def test_grounded_model_interpretation_preserved(self, planner, reader):
-        planner.return_value.chat.return_value = {"message": {"content": '{"companies":["OMEGA"]}'}}
+        planner.return_value.chat.return_value = model_response(["OMEGA"],research=self.question.splitlines())
         def response(question, docs, **kwargs):
             self.assertTrue(kwargs["research_mode"])
             citation = reference(docs[0])
@@ -96,7 +100,7 @@ class OpenResearchTests(unittest.TestCase):
     @patch("rag_v3.query.read_evidence")
     @patch("rag_v3.search.client")
     def test_missing_question_repairs_only_that_facet(self, planner, reader):
-        planner.return_value.chat.return_value = {"message": {"content": '{"companies":["OMEGA"]}'}}
+        planner.return_value.chat.return_value = model_response(["OMEGA"],research=self.question.splitlines())
         def response(question, docs, **kwargs):
             citation = reference(docs[0])
             if "Answer only these unanswered parts" in question:
@@ -130,13 +134,13 @@ class OpenResearchTests(unittest.TestCase):
 @unittest.skipUnless(DATABASE.exists() and (ROOT/"AUROPHARMA_documents").exists(),"Local Aurobindo index required")
 class ActualAurobindoResearch(unittest.TestCase):
     def test_actual_question_offline(self):
-        result = inspect_retrieval(QUESTION, db=DATABASE, llm=False,
+        result = planned_call(inspect_retrieval,QUESTION,model_response(["AUROPHARMA"],research=QUESTION.splitlines()),db=DATABASE,
                                    top_k=8, progress=lambda *_:None)
         self.assertEqual(result["plan"].metrics, [])
         self.assertEqual(len(result["selections"]), 3)
         pages = {p["page_id"] for s in result["selections"] for p in s["pages"]}
         self.assertLessEqual(len(pages), 24)
-        answer = answer_question(QUESTION, db=DATABASE, llm=False, top_k=8, show_retrieval=False)
+        answer = planned_call(answer_question,QUESTION,model_response(["AUROPHARMA"],research=QUESTION.splitlines()),db=DATABASE,top_k=8,show_retrieval=False)
         self.assertIn("Total Formulations: 9,102", answer)
         self.assertIn("88.7%", answer)
         self.assertIn("Revenue is not product-level profit", answer)

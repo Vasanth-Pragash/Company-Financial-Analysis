@@ -3,6 +3,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from test import model_response, planned_call
 from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
@@ -70,7 +71,7 @@ class RecoveryTests(unittest.TestCase):
             saved = json.dumps(legacy)
             con.execute("UPDATE pages SET facts=? WHERE id=?",(saved,page_id))
         frames = []
-        answer_question("NIM for ALPHA Q3 FY26 and 9M FY26",db=self.db,llm=False,show_retrieval=False,on_data=frames.append)
+        planned_call(answer_question,"NIM for ALPHA Q3 FY26 and 9M FY26",model_response(["ALPHA"],["nim"]),db=self.db,show_retrieval=False,on_data=frames.append)
         frame = frames[-1]
         self.assertEqual(dict(zip(frame.period,frame.base)),{"Q3 FY2026":Decimal(".0399"),"9M FY2026":Decimal(".0388")})
         self.assertTrue(frame.status.str.contains("layout recovered").all())
@@ -119,7 +120,8 @@ class RecoveryTests(unittest.TestCase):
         docs = list(pages("ALPHA",db=self.db))
         target = next(p for p in docs if quote in p["body"])
         frames = []
-        with patch("rag_v3.retrieval.client",side_effect=ConnectionError), patch("rag_v3.metric_recovery.client") as api:
+        with patch("rag_v3.search.client") as planner, patch("rag_v3.retrieval.client",side_effect=ConnectionError), patch("rag_v3.metric_recovery.client") as api:
+            planner.return_value.chat.return_value = model_response(["ALPHA"],["nim"])
             api.return_value.chat.side_effect = [
                 {"done_reason":"length","message":{"content":"{"}},
                 {"message":{"content":json.dumps({"claims":[{"page_id":target["page_id"],"quote":quote}]})}},
@@ -138,7 +140,7 @@ class RecoveryTests(unittest.TestCase):
         path = folder / "Beta Industries Report FY26.txt"
         path.write_text("Original source document for a mocked two-page selection.")
         ingest("BETA",folder=folder,db=self.db, validate_identity=False)
-        plan = plan_question("Revenue for BETA FY26",db=self.db)
+        plan = planned_call(plan_question,"Revenue for BETA FY26",model_response(["BETA"],["revenue"]),db=self.db)
         first = next(pages("BETA",db=self.db))
         first["body"] = "Revenue highlights are on the next page."
         second = dict(first,page_id=first["page_id"]+1000,page=2,location="p. 2",

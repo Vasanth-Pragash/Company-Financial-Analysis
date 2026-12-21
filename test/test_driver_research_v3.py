@@ -8,6 +8,7 @@ from rag_v3 import answer_question, ingest
 from rag_v3.query import retrieval_run as actual_retrieval
 from rag_v3.reader import read_evidence, reference
 from rag_v3.store import DATABASE, ROOT, digest
+from test import model_response, planned_call
 
 
 def keyword_retrieval(*args, **kwargs):
@@ -37,13 +38,13 @@ class DriverResearchTests(unittest.TestCase):
     @patch("rag_v3.reader.client")
     @patch("rag_v3.search.client")
     def test_wrong_peer_claim_and_failed_reader_use_source_fallback(self,planner,synthesizer,retrieve,reader):
-        planner.return_value.chat.return_value = {"message":{"content":'{"companies":["ALPHA","BETA"],"sub_questions":["production efficiency"]}'}}
+        planner.return_value.chat.return_value = model_response(["ALPHA","BETA"],["scrap rate"],research=["production efficiency"])
         synthesizer.return_value.chat.return_value = {"message":{"content":"No evidence for BETA."}}
         def read(question,docs,**kwargs):
             companies = {page["company"] for page in docs}
             self.assertEqual(len(companies),1)
             company = next(iter(companies))
-            self.assertIn(f"Analyze ONLY {company}",question)
+            self.assertIn(f"Research {company} independently",question)
             if company=="BETA":
                 raise RuntimeError("Simulated length limit")
             return f"No evidence for BETA. {reference(docs[0])}"
@@ -87,7 +88,7 @@ class DriverResearchTests(unittest.TestCase):
     @patch("rag_v3.reader.client")
     @patch("rag_v3.search.client")
     def test_synthesis_requires_citations_from_both_companies(self,planner,synthesizer,retrieve,reader):
-        planner.return_value.chat.return_value = {"message":{"content":'{"companies":["ALPHA","BETA"],"sub_questions":["production efficiency"]}'}}
+        planner.return_value.chat.return_value = model_response(["ALPHA","BETA"],["scrap rate"],research=["production efficiency"])
         refs = {}
         def read(question,docs,**kwargs):
             company = docs[0]["company"]
@@ -114,8 +115,9 @@ class DriverResearchTests(unittest.TestCase):
 class RealDriverEvidence(unittest.TestCase):
     def test_actual_saved_cross_company_question_without_generation(self):
         frames = []
-        answer = answer_question("What are the key factors that influenced the NIM figures for KVB on a quarter-to-quarter basis during Q1-Q4 2026? Are these factors the same as those that affected CUB during the same period, and what are the commonalities or differences?",
-                                 llm=False,show_retrieval=False,on_data=frames.append)
+        answer = planned_call(answer_question,"What are the key factors that influenced the NIM figures for KVB on a quarter-to-quarter basis during Q1-Q4 2026? Are these factors the same as those that affected CUB during the same period, and what are the commonalities or differences?",
+                                 model_response(["KVB","CUB"],["nim"],research=["NIM drivers, management commentary on cost of funds and lag in reduction of deposit rates"]),
+                                 show_retrieval=False,on_data=frames.append)
         self.assertEqual(frames[0].base.notna().sum(),8)
         self.assertIn("lag in reduction",answer)
         self.assertIn("cost of funds",answer)

@@ -5,8 +5,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .lookup import ALIASES, metric_name, normalize, requested
-from .metrics import discover_metrics, metric_rule
+from .lookup import metric_name, normalize, requested
+from .metrics import metric_rule
 from .periods import period, year
 from .store import as_list, connect, DATABASE
 
@@ -252,139 +252,200 @@ class QueryPlan:
     metric_overrides: dict = field(default_factory=dict)
     company_aliases: dict = field(default_factory=dict)
     research_facets: list[ResearchFacet] = field(default_factory=list)
-    context_metrics: list[str] = field(default_factory=list)
     read_all: bool = False
     inspect_images: bool = False
+    # These are request-local instructions, not a catalogue of metrics.
+    calculation_request: str = ""
+    model_planned: bool = False
+    clarification: str = ""
+    export_requested: bool = False
+
+
+class PlanningError(RuntimeError):
+    """The required language-model planning step did not complete."""
+
+
+def require_model(llm=True):
+    if llm is not True:
+        raise PlanningError("All natural-language queries require the local language model. The non-model query mode has been removed.")
+
+
+def interpret_question(question, registry, *, model, api, context, filters):
+    """Ask the model to plan work before deterministic lookup or retrieval."""
+    if api is None:
+        from .search import client
+        api = client(timeout=90)
+    aliases = {c: sorted(e["aliases"]) for c, e in registry.items()}
+    prompt = ("You are the financial analyst planning the logical steps needed to answer the user's question. "
+              "Return JSON, not an answer or financial values. Use your own financial knowledge; there is no list of supported metrics. "
+              "Return companies (exact catalog keys), unknown_companies (explicitly requested but absent names), "
+              "reported_metrics (list of objects with name, unit_kind, period_kind and direction), "
+              "calculation (a concise natural-language instruction specifying the derived metrics or decompositions to calculate, or empty string), "
+              "research_questions (list of focused evidence questions for interpretation, drivers, comparison and qualitative analysis, or empty list), "
+              "statements (list of balance_sheet, income_statement, cash_flow only when the actual statements are requested), "
+              "periods (explicit fiscal periods only, such as FY2026 or Q2 FY2026; empty for latest or relative dates), "
+              "scope (standalone, consolidated, or empty), document_types (annual report, presentation, transcript, results, or empty), "
+              "export_excel (true only for a workbook request), read_all (true only when the user wants the entire document read), "
+              "inspect_images (true for original source visual inspection, not generated charts), "
+              "and clarification (empty unless a material ambiguity prevents useful progress). "
+              "For a metric, unit_kind is currency, percent, multiple, ratio, days, count or any; "
+              "period_kind is snapshot, duration or unknown; direction is higher, lower or none, particularly when ranking is requested. "
+              "When the user requests a value commonly disclosed by the company, prefer reported_metrics using ordinary accounting labels; "
+              "do not recalculate a published value unnecessarily. The workflow can attempt a derivation if lookup fails. "
+              "For a requested calculation, decomposition, or metric unlikely to be directly disclosed, set calculation even if the user says 'what is' rather than 'calculate'; use any financial metric you understand. "
+              "If the user explicitly wants an as-reported value, do not substitute a calculated definition. "
+              "Use both calculation and research_questions if useful; open-ended questions can require supporting calculations, not merely text retrieval. "
+              "Keep numerical and qualitative requests distinct; do not treat risks, products, processes, catalysts or strategy as financial row labels. "
+              "When a calculated metric requires balance-sheet or income-statement inputs, don't request the entire statement as output. "
+              "Preserve all explicit requests, company restrictions, dates, formulas and conventions. Do not invent periods or values. "
+              "Select the actual company keys from the catalog, including peers when asked. Do not invent companies. "
+              "If no company can reasonably be inferred, ask a clarification; select the entire catalog only when the question warrants it.")
+    payload = json.dumps({"catalog": aliases, "question": question, "explicit_filters": filters}, default=str, ensure_ascii=False)
+    response = api.chat(model=model, messages=[{"role":"system","content":prompt},{"role":"user","content":payload}], format="json",
+                        options={"temperature":0,"num_predict":1400,"num_ctx":context}, think=False if model.startswith("qwen3:") else None)
+    data = json.loads(response["message"]["content"])
+    if not isinstance(data,dict) or response.get("done_reason")=="length":
+        raise ValueError("Incomplete model query plan.")
+    return data
 
 
 def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=None,
                   periods=None, statements=None, scope=None, pages=None, annual_only=False,
-                  llm=False, model="qwen3:14b", api=None):
+                  llm=True, model="qwen3:14b", api=None, context=16384):
+    """Require a model-selected plan; Python validates filters and tool arguments."""
+    require_model(llm)
     registry = catalog(db)
-    parsed = requested(question)
-    names = [c for c, entry in registry.items() if any(contains(question, alias) for alias in entry["aliases"])]
+    filters = dict(company=company, files=files, metrics=metrics, periods=periods,
+                   statements=statements, scope=scope, pages=pages, annual_only=annual_only)
+    try:
+        data = interpret_question(question, registry, model=model, api=api, context=context, filters=filters)
+    except Exception as error:
+        raise PlanningError(f"The local model ({model}) could not interpret the question ({type(error).__name__}). "
+                            "Check Ollama and the selected model, then retry. No query was executed.") from error
+
+    def strings(key):
+        value = data.get(key)
+        if value is None:
+            return []
+        if not isinstance(value,list) or not all(isinstance(s,str) for s in value):
+            raise PlanningError(f"The model returned an invalid {key} field. Please retry.")
+        return list(dict.fromkeys(s.strip() for s in value if s.strip()))
+
+    def instruction(key):
+        value = data.get(key)
+        if value is None:
+            return ""
+        if not isinstance(value,str):
+            raise PlanningError(f"The model returned an invalid {key} field. Please retry.")
+        return value.strip()
+
+    selected = strings("companies")
+    unknown = [*strings("unknown_companies"), *[c for c in selected if c not in registry]]
+    names = [c for c in selected if c in registry]
+    # Literal company/file filters are constraints, not alternative query planners.
+    explicit_names = [c for c, entry in registry.items() if any(contains(question, alias) for alias in entry["aliases"])]
     explicit_files = as_list(files) or list(dict.fromkeys(f for entry in registry.values() for f in entry["files"]
                                                         if f.casefold() in question.casefold()))
     if explicit_files:
         owners = [c for c, entry in registry.items() if set(explicit_files) & set(entry["files"])]
         missing = set(explicit_files) - {f for entry in registry.values() for f in entry["files"]}
-        if missing: raise LookupError(f"Not indexed: {sorted(missing)}")
-        names = [c for c in names if c in owners] or owners
+        if missing:
+            raise LookupError(f"Not indexed: {sorted(missing)}")
+        names = [c for c in (explicit_names or names) if c in owners] or owners
+    elif explicit_names:
+        # Preserve named companies; only permit model-selected additional firms
+        # when the request actually asks for a peer group.
+        group = re.search(r"\b(?:peers?|all (?:indexed |available )?(?:banks|companies)|other (?:banks|companies))\b",question,re.I)
+        names = list(dict.fromkeys([*explicit_names,*names])) if group else explicit_names
     if company is not None:
         names = []
         for item in as_list(company):
-            matches = [c for c, e in registry.items() if any(normalize(item) == normalize(a) for a in e["aliases"])]
-            if len(matches) != 1: raise LookupError(f"Unknown or ambiguous company: {item}")
+            matches = [c for c, entry in registry.items() if any(normalize(item)==normalize(a) for a in entry["aliases"])]
+            if len(matches)!=1:
+                raise LookupError(f"Unknown or ambiguous company: {item}")
             names.extend(matches)
-    comparison = bool(re.search(r"\b(compare|comparison|rank|ranking|peer[s]?|versus|vs|across|benchmark)\b", question, re.I))
-    banks = [c for c, e in registry.items() if any(contains(a, "bank") or "bank" in a.casefold() for a in e["aliases"])]
-    peer_group = bool(re.search(r"\b(?:all|other|indexed|available|multiple|peer)\s+banks?\b|\b(?:banking peers|banks|its peers)\b", question, re.I))
-    inferred_banks = company is None and not explicit_files and not names and not peer_group and banks and any(metric_rule(m).sector=="banking" for m in parsed["metrics"])
-    if inferred_banks:
-        names = banks.copy()
-    if company is None and not explicit_files and len(names)==1 and names[0] in banks and re.search(r"\bpeers\b",question,re.I):
-        peer_group = True
-    if company is None and not explicit_files and banks and peer_group and (len(names) < 2 or re.search(r"\ball\b", question, re.I)):
-        names = list(dict.fromkeys(names + banks))
-    detected = list(dict.fromkeys(names))
-    notes = []
-    if inferred_banks:
-        notes.append("Banking metrics without a named company: comparing indexed banks.")
-    if not names:
-        names = list(registry)
-        if not re.search(r"\b(?:all|indexed|available)\s+companies\b",question,re.I):
-            notes.append("No unambiguous company name; searching the indexed corpus rather than assuming KVB.")
-    doc_types = [kind for kind, pattern in TYPES.items() if re.search(pattern, question, re.I)]
-    if annual_only: doc_types = ["annual report"]
+
+    proposed = data.get("reported_metrics")
+    if proposed is None:
+        proposed = []
+    if not isinstance(proposed,list):
+        raise PlanningError("The model returned invalid reported metrics. Please retry.")
+    dynamic_metrics, dynamic_rules = [], {}
+    for item in proposed:
+        if isinstance(item,str):
+            item = {"name": item}
+        if not isinstance(item,dict) or not isinstance(item.get("name"),str):
+            raise PlanningError("The model returned an invalid financial metric. Please retry.")
+        name = metric_name(item["name"])
+        if not name or len(name)>120:
+            raise PlanningError("The model returned an invalid financial metric name. Please retry.")
+        dynamic_metrics.append(name)
+        rule = metric_rule(name,question)
+        fields = {}
+        # Model-provided semantics are request-local. Established source
+        # validation rules still protect known labels, periods and currencies.
+        for key, choices, default in (
+                ("unit_kind",{"currency","percent","multiple","ratio","days","count","any"},"any"),
+                ("period_kind",{"snapshot","duration","unknown"},"unknown"),
+                ("direction",{"higher","lower","none"},"none")):
+            value = item.get(key)
+            if isinstance(value,str) and value in choices and getattr(rule,key)==default:
+                fields[key] = value
+        if fields:
+            dynamic_rules[name] = fields
+
+    research = strings("research_questions")
+    calculation = instruction("calculation")
+    clarification = instruction("clarification")
+    requested_statements = strings("statements")
+    if not set(requested_statements) <= {"balance_sheet","income_statement","cash_flow"}:
+        raise PlanningError("The model proposed an unknown statement type. Please retry.")
+    if not (dynamic_metrics or calculation or research or requested_statements or clarification):
+        raise PlanningError("The local model did not produce a usable query plan. Please retry or clarify the question.")
+    if not names and not clarification:
+        if unknown:
+            clarification = "The requested company is not in the financial index: " + ", ".join(dict.fromkeys(unknown))
+        else:
+            raise PlanningError("The model did not identify an indexed company. Please specify the company and retry.")
+
+    # Preserve explicit temporal/source filters. Model-inferred periods are
+    # allowed only when a concrete period is valid, not an invented latest year.
     dates = query_periods(question) if periods is None else [period(str(p)) or str(p) for p in as_list(periods)]
-    location = re.search(r"\b(?:page|slide)\s+(\d+)\b", question, re.I)
-    narrative = bool(re.search(r"\b(why|explain|drivers?|analy[sz]e|summari[sz]e|guidance|outlook|forecast|expectations?|target|thesis|strategy|risks?|impact|affect(?:s|ed|ing)?|caus(?:e|es|ed|ing)|factors?|reasons?)\b", question, re.I))
-    if metrics is None and not parsed["statements"] and (not narrative or not parsed["metrics"]):
-        discovered = discover_metrics(question,db,names)
-        if discovered:
-            parsed = requested(question,extra_metrics=discovered)
-    requested_metrics = list(dict.fromkeys(metric_name(m) for m in (as_list(metrics) if metrics is not None else parsed["metrics"])))
-    # A qualitative mention of a metric or a question about business segments
-    # is research context, not a request to invent ticker-level observations.
-    # Keep explicit KPI/period requests and caller-supplied metrics unchanged.
-    context_metrics = []
-    if metrics is None and not parsed["statements"]:
-        required = set()
-        for part in question_parts(question):
-            part_metrics = {metric_name(m) for m in requested(part,extra_metrics=requested_metrics)["metrics"]}
-            qualitative = bool(re.search(r"\b(?:drivers?|risks?|causes?|factors?|why|outlook|strategy|thesis|opportunities|catalysts?|affect\w*)\b",part,re.I))
-            request_amount = bool(re.search(r"\b(?:show|give|list|report|calculate|latest|how much|how many|rank|compare)\b",part,re.I))
-            if not within_business_question(part) and (not qualitative or dates or request_amount):
-                required.update(part_metrics)
-        context_metrics = [m for m in requested_metrics if m not in required]
-        requested_metrics = [m for m in requested_metrics if m in required]
-    narrative = narrative or not requested_metrics and not parsed["statements"]
-    plan = QueryPlan(question, names, requested_metrics,
-                     dates, as_list(statements) if statements is not None else parsed["statements"], scope or parsed["scope"],
-                     doc_types, explicit_files or None, as_list(pages) or ([int(location[1])] if location else None),
-                     bool(re.search(r"\b(latest|most recent|newest|current)\b", question, re.I)) and not dates,
-                     comparison, narrative, notes=notes,context_metrics=context_metrics)
-    # Exhaustive reading is expensive; use it for requests about a whole source,
-    # not ordinary questions about a full fiscal year or a financial metric.
-    plan.read_all = bool(re.search(
+    if not dates and periods is None and not re.search(r"\b(?:latest|newest|current|most recent|last|past)\b",question,re.I):
+        dates = [p for p in (period(x) for x in strings("periods")) if p]
+    doc_types = [kind for kind, pattern in TYPES.items() if re.search(pattern, question, re.I)]
+    if annual_only:
+        doc_types = ["annual report"]
+    elif not doc_types:
+        doc_types = [t for t in strings("document_types") if t in TYPES]
+    explicit_scopes = re.findall(r"\b(?:consolidated|standalone)\b",question,re.I)
+    scopes = set(s.lower() for s in explicit_scopes)
+    model_scope = instruction("scope")
+    chosen_scope = scope or (next(iter(scopes)) if len(scopes)==1 else model_scope if not scopes and model_scope in {"standalone","consolidated"} else None)
+    location = re.search(r"\b(?:page|slide)\s+(\d+)\b",question,re.I)
+    plan = QueryPlan(
+        question, names, list(dict.fromkeys(metric_name(m) for m in as_list(metrics))) if metrics is not None else list(dict.fromkeys(dynamic_metrics)),
+        dates, as_list(statements) if statements is not None else requested_statements, chosen_scope,
+        doc_types, explicit_files or None, as_list(pages) or ([int(location[1])] if location else None),
+        bool(re.search(r"\b(latest|most recent|newest|current)\b",question,re.I)) and not dates,
+        bool(re.search(r"\b(compare|comparison|rank|ranking|peer[s]?|versus|vs|across|benchmark)\b",question,re.I)),
+        bool(research), sub_questions=research or [question], metric_overrides=dynamic_rules,
+        calculation_request=calculation, model_planned=True, clarification=clarification,
+        export_requested=data.get("export_excel") is True,
+    )
+    if unknown:
+        plan.notes.append("Not in the index: " + ", ".join(dict.fromkeys(unknown)))
+    plan.company_aliases = {c: sorted(registry[c]["aliases"]) for c in names}
+    # Explicit full-source and visual requests are tool constraints, not metric routing.
+    plan.read_all = data.get("read_all") is True or bool(re.search(
         r"\b(?:entire|whole|full|complete)\s+(?:(?:latest|annual|investor|earnings|financial)\s+)*"
         r"(?:report|presentation|document|filing|file|transcript|call|source)s?\b"
-        r"|\b(?:all|every)\s+(?:source\s+)?pages?\b|\b(?:from start to finish|in its entirety)\b", question, re.I))
-    # A request to plot verified financial data is not an instruction to render
-    # source images. Inspect an original image when explicitly requested, or
-    # when the user asks about a visual on a specific source page.
+        r"|\b(?:all|every)\s+(?:source\s+)?pages?\b|\b(?:from start to finish|in its entirety)\b", question,re.I))
     visual = r"(?:images?|charts?|graphs?|diagrams?|figures?|scans?|visuals?)"
-    plan.inspect_images = bool(re.search(rf"\b(?:original|source|embedded|scanned)\s+{visual}\b|\bas (?:an? )?{visual}\b",question,re.I)
+    plan.inspect_images = data.get("inspect_images") is True or bool(re.search(rf"\b(?:original|source|embedded|scanned)\s+{visual}\b|\bas (?:an? )?{visual}\b",question,re.I)
         or plan.page_numbers and re.search(rf"\b{visual}\b",question,re.I))
-    if plan.read_all or plan.inspect_images:
-        plan.narrative = True
-    # Local decomposition supplements deterministic constraints; it cannot erase requested metrics or dates.
-    if llm and (plan.narrative or not plan.metrics and not plan.statements or not detected or inferred_banks):
-        try:
-            if api is None:
-                from .search import client
-                api = client(timeout=90)
-            aliases = {c: sorted(e["aliases"]) for c, e in registry.items()}
-            prompt = ("Plan a financial RAG retrieval, not an answer. Return JSON with companies (exact catalog keys), "
-                      "metrics (only explicitly requested numerical observations, never topics such as risks, products, processes, catalysts or strategy), "
-                      "sub_questions (focused evidence queries covering each part of the user's request, including qualitatively framed research), "
-                      "and unknown_companies (explicitly requested but absent names). Do not invent periods or values. "
-                      f"Catalog: {json.dumps(aliases)}\nQuestion: {question}")
-            response = api.chat(model=model, messages=[{"role":"user","content":prompt}], format="json",
-                                options={"temperature":0,"num_predict":1000}, think=False if model.startswith("qwen3:") else None)
-            data = json.loads(response["message"]["content"])
-            def strings(key):
-                value = data.get(key, [])
-                return [s.strip() for s in value if isinstance(s,str) and s.strip()] if isinstance(value,list) else []
-            selected = [c for c in strings("companies") if c in registry]
-            explicit_group = peer_group or bool(re.search(r"\b(?:all|indexed|available)\s+companies\b",question,re.I))
-            if (not detected or inferred_banks) and selected and company is None and not explicit_files and not explicit_group:
-                plan.companies = selected
-                plan.notes = ["Company scope inferred by local query planner: " + ", ".join(selected)]
-            # Even a confident model cannot turn an unrecognized concept into
-            # a mandatory numerical cell; exact registry/index labels and
-            # caller overrides are authoritative. Model topics enrich research.
-            suggested_topics = [m for m in strings("metrics") if m and m not in plan.metrics]
-            plan.sub_questions = list(dict.fromkeys(strings("sub_questions")))
-            if not plan.metrics and not plan.statements and not plan.sub_questions:
-                plan.sub_questions = suggested_topics
-            unknown = strings("unknown_companies")
-            if unknown:
-                plan.notes.append("Not in the index: " + ", ".join(unknown))
-                if (not detected or inferred_banks) and not selected and company is None and not explicit_files:
-                    plan.companies = []
-        except Exception as error:
-            plan.notes.append(f"Local planner unavailable; deterministic planning used ({type(error).__name__}).")
-    if not plan.sub_questions:
-        plan.sub_questions = [question]
-    if plan.narrative and not plan.metrics and not plan.statements:
-        plan.research_facets = research_facets(question,plan.sub_questions)
-    elif plan.narrative and plan.metrics and len(question_parts(question))>1:
-        # A peer follow-up still belongs to the dated metric analysis.
-        # Only independent qualitative requests add distinct research facets.
-        separate = [part for part in question_parts(question) if facet_kind(part) in {"risk","business_mix"}
-                    or re.search(r"\b(?:alpha|investment thesis|strategy|moat|catalysts?)\b",part,re.I)]
-        if separate:
-            plan.research_facets = research_facets("\n".join(separate))
-    plan.company_aliases = {company: sorted(registry[company]["aliases"]) for company in plan.companies}
+    plan.narrative = plan.narrative or plan.read_all or plan.inspect_images
+    if research:
+        plan.research_facets = (research_facets("\n".join(research)) if plan.metrics or plan.statements or calculation
+                                else research_facets(question,research))
     return plan

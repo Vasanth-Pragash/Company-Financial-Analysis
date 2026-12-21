@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Vasanth Pragash
 """Regression tests for natural-language routing and independent retrieval coverage."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,11 +13,13 @@ from rag_v3.comparison import compare
 from rag_v3.query_plan import query_periods, period_sort
 from rag_v3.store import DATABASE, ROOT
 from rag_v3.reader import reference
+from rag_v3.query_plan import PlanningError
+from test import model_response, planned_call
 
 
-def query_frame(question, **options):
+def query_frame(question, response, **options):
     frames = []
-    answer_question(question, llm=False, show_retrieval=False, on_data=frames.append, **options)
+    planned_call(answer_question, question, response, show_retrieval=False, on_data=frames.append, **options)
     return frames[-1]
 
 
@@ -39,10 +42,10 @@ class QueryRegression(unittest.TestCase):
             ingest(company,folder=folder,db=self.db, validate_identity=False)
 
     def test_full_name_and_file_selection(self):
-        plan = plan_question("What is the NIM for Alpha Bank in Q1 FY26?",db=self.db)
+        plan = planned_call(plan_question, "What is the NIM for Alpha Bank in Q1 FY26?", model_response(["ALPHA"],["nim"]),db=self.db)
         self.assertEqual(plan.companies,["ALPHA"])
         self.assertEqual(plan.periods,["Q1 FY2026"])
-        result = query_frame(plan.question,db=self.db)
+        result = query_frame(plan.question,model_response(["ALPHA"],["nim"]),db=self.db)
         self.assertEqual(result.base.iloc[0],Decimal(".04"))
         self.assertIn("Alpha Bank Investor Presentation",result.source.iloc[0])
 
@@ -54,15 +57,15 @@ class QueryRegression(unittest.TestCase):
         self.assertEqual(period_sort("Q1 FY2026"),period_sort("2025-06-30"))
 
     def test_prompt_distinguishes_original_visuals_from_generated_charts(self):
-        plan = plan_question("Plot a chart of Alpha Bank NIM for the full fiscal year FY26",db=self.db)
+        plan = planned_call(plan_question,"Plot a chart of Alpha Bank NIM for the full fiscal year FY26",model_response(["ALPHA"],["nim"]),db=self.db)
         self.assertFalse(plan.inspect_images)
         self.assertFalse(plan.read_all)
-        self.assertTrue(plan_question("Read the original chart on page 2 of Alpha Bank's presentation",db=self.db).inspect_images)
-        self.assertTrue(plan_question("Summarize the entire latest earnings call for Alpha Bank",db=self.db).read_all)
+        self.assertTrue(planned_call(plan_question,"Read the original chart on page 2 of Alpha Bank's presentation",model_response(["ALPHA"],research=["Original chart"]),db=self.db).inspect_images)
+        self.assertTrue(planned_call(plan_question,"Summarize the entire latest earnings call for Alpha Bank",model_response(["ALPHA"],research=["Summarize earnings call"]),db=self.db).read_all)
 
     def test_cross_company_per_period_rank_and_sources(self):
         q="Compare NIM, ROE, ROA and Gross NPA across all banks Q1-Q2 FY26 and rank them"
-        frame=query_frame(q,db=self.db)
+        frame=query_frame(q,model_response(["ALPHA","BETA"],["nim","roe","roa","gnpa"]),db=self.db)
         self.assertEqual(set(frame.company),{"ALPHA","BETA"})
         self.assertEqual(len(frame),16)
         self.assertEqual(frame.base.notna().sum(),16)
@@ -71,29 +74,28 @@ class QueryRegression(unittest.TestCase):
         self.assertEqual(ranks["BETA","NIM","Q2 FY2026"],1)
         self.assertEqual(ranks["ALPHA","GNPA","Q1 FY2026"],1)
         self.assertTrue(all(frame.source.str.contains("Investor Presentation")))
-        text=answer_question(q,db=self.db,llm=False,show_retrieval=False)
+        text=planned_call(answer_question,q,model_response(["ALPHA","BETA"],["nim","roe","roa","gnpa"]),db=self.db,show_retrieval=False)
         self.assertIn("Reported metric comparison",text)
         self.assertIn("provisional rank",text)
 
     def test_missing_combinations_and_latest_common(self):
         q="Compare NIM for Alpha Bank and Beta Bank Q1-Q3 FY26"
-        frame=query_frame(q,db=self.db)
+        frame=query_frame(q,model_response(["ALPHA","BETA"],["nim"]),db=self.db)
         self.assertEqual(len(frame),6)
         self.assertEqual(frame[frame.period=="Q3 FY2026"].base.notna().sum(),0)
         self.assertTrue(frame[frame.period=="Q3 FY2026"]["rank"].isna().all())
-        latest=query_frame("Compare latest NIM across all banks",db=self.db)
+        latest=query_frame("Compare latest NIM across all banks",model_response(["ALPHA","BETA"],["nim"]),db=self.db)
         self.assertEqual(set(latest.period),{"Q2 FY2026"})
-        last=query_frame("Compare NIM over the last 3 quarters across all banks",db=self.db)
+        last=query_frame("Compare NIM over the last 3 quarters across all banks",model_response(["ALPHA","BETA"],["nim"]),db=self.db)
         self.assertEqual(set(last.period),{"Q4 FY2025","Q1 FY2026","Q2 FY2026"})
 
     def test_distinct_retrieval_shots_and_document_type(self):
-        result=inspect_retrieval("Compare NIM and ROE for Alpha Bank and Beta Bank Q1-Q2 FY26",db=self.db,
-                                 llm=False,top_files=1,top_k=1,progress=lambda *_:None)
+        result=planned_call(inspect_retrieval,"Compare NIM and ROE for Alpha Bank and Beta Bank Q1-Q2 FY26",model_response(["ALPHA","BETA"],["nim","roe"]),db=self.db,top_files=1,top_k=1,progress=lambda *_:None)
         self.assertEqual(len(result["selections"]),8)
         for item in result["selections"]:
             self.assertEqual(len(item["pages"]),1)
             self.assertEqual(item["pages"][0]["company"],item["task"].company)
-        result=inspect_retrieval("Summarize the latest earnings call for Beta Bank",db=self.db,llm=False,progress=lambda *_:None)
+        result=planned_call(inspect_retrieval,"Summarize the latest earnings call for Beta Bank",model_response(["BETA"],research=["Summarize earnings call"]),db=self.db,progress=lambda *_:None)
         self.assertTrue(all("Earnings Call" in p["source"] for item in result["selections"] for p in item["pages"]))
 
     @patch("rag_v3.search.client")
@@ -103,6 +105,7 @@ class QueryRegression(unittest.TestCase):
         retrieval.return_value=api
         api.list.return_value={"models":[{"model":"nomic-embed-text","digest":"test"}]}
         api.show.return_value={"modelinfo":{"test.context_length":32768}}
+        api.chat.return_value = model_response(["ALPHA"],research=["digital deposits"])
         api.embed.side_effect=lambda **kw:{"embeddings":[[1.,0.] for _ in kw["input"]]}
         embed("ALPHA",files="Alpha Bank Investor Presentation Q2 FY26.csv",db=self.db)
         result=inspect_retrieval("Explain digital deposits for Alpha Bank",db=self.db,llm=True,
@@ -111,15 +114,13 @@ class QueryRegression(unittest.TestCase):
         sources={p["source"] for shot in result["selections"] for p in shot["pages"]}
         self.assertIn("Alpha Bank Earnings Call Q2 FY26.txt",sources)
         self.assertIn("Alpha Bank Investor Presentation Q2 FY26.csv",sources)
-        api.chat.return_value = {"message":{"content":"{}"}}
         api.embed.reset_mock()
-        offline = inspect_retrieval("Explain digital deposits for Alpha Bank",db=self.db,llm=False,
-                                   top_files=2,progress=lambda *_:None)
-        self.assertIn("keyword/direct",offline["retrieval_mode"])
+        with self.assertRaises(PlanningError):
+            inspect_retrieval("Explain digital deposits for Alpha Bank",db=self.db,llm=False)
         api.embed.assert_not_called()
 
     def test_unverified_values_not_ranked(self):
-        plan=plan_question("Compare Gross NPA across all banks Q1 FY26",db=self.db)
+        plan=planned_call(plan_question,"Compare Gross NPA across all banks Q1 FY26",model_response(["ALPHA","BETA"],["gnpa"]),db=self.db)
         base=dict(label="Gross NPA (%)",period="Q1 FY2026",heading="Q1 FY26",unit="%",scope="standalone",
                   page=1,location="p. 1",source="report.pdf",kind="actual",reported=Decimal(1),raw="1",status="parsed")
         rows=[dict(base,company="ALPHA",base=Decimal(".01")),dict(base,company="BETA",base=None,status="vision review")]
@@ -131,16 +132,56 @@ class QueryRegression(unittest.TestCase):
         result=compare(plan,pd.DataFrame(rows),{"ALPHA":3,"BETA":3})
         self.assertTrue(pd.isna(result.loc[result.company=="BETA","value"].iloc[0]))
 
-    def test_llm_decomposition_is_additive_and_bad_plan_falls_back(self):
+    def test_model_called_for_known_and_new_metrics(self):
+        api = Mock()
+        api.chat.return_value = {"message": {"content": json.dumps({
+            "companies": ["ALPHA"],
+            "reported_metrics": [{"name": "NIM", "unit_kind": "percent"},
+                                 {"name": "Novel efficiency measure", "unit_kind": "multiple",
+                                  "period_kind": "duration", "direction": "higher"}],
+            "calculation": "", "research_questions": [], "statements": [],
+        })}}
+        plan = plan_question("Compare NIM and novel efficiency measure for Alpha Bank in Q1 FY26",
+                             db=self.db, llm=True, api=api)
+        api.chat.assert_called_once()
+        self.assertTrue(plan.model_planned)
+        self.assertEqual(plan.companies, ["ALPHA"])
+        self.assertEqual(plan.periods, ["Q1 FY2026"])
+        self.assertEqual(plan.metrics, ["nim", "novel efficiency measure"])
+        self.assertEqual(plan.metric_overrides["novel efficiency measure"]["unit_kind"], "multiple")
+
+    def test_model_selects_workbook_tool_without_excel_keyword(self):
+        path = self.folder / "requested.xlsx"
+        result = planned_call(answer_question,"Create a workbook with Alpha Bank NIM in Q1 FY26",
+                              model_response(["ALPHA"],["nim"],export=True),
+                              db=self.db,export_destination=path,show_retrieval=False)
+        self.assertEqual(result,path)
+        self.assertTrue(path.is_file())
+
+    def test_model_clarification_stops_before_retrieval(self):
+        question = "What is their return?"
+        with patch("rag_v3.query.collect_documents") as collect:
+            result = planned_call(answer_question,question,model_response(clarification="Which company and definition of return?"),
+                                  db=self.db,show_retrieval=False)
+            collect.assert_not_called()
+        self.assertEqual(result,"Which company and definition of return?")
+
+    def test_malformed_unavailable_or_disabled_model_cannot_route_query(self):
         api=Mock()
-        api.chat.return_value={"message":{"content":'{"companies":["GAMMA"],"metrics":["revenue"],"sub_questions":["deposit growth","funding cost"]}'}}
-        plan=plan_question("Explain NIM for Alpha Bank Q1 FY26",db=self.db,llm=True,api=api)
-        self.assertEqual(plan.companies,["ALPHA"])
-        self.assertEqual(plan.metrics,["nim"])
-        self.assertEqual(plan.sub_questions,["deposit growth","funding cost"])
         api.chat.return_value={"message":{"content":"invalid json"}}
-        plan=plan_question("Explain NIM for Alpha Bank Q1 FY26",db=self.db,llm=True,api=api)
-        self.assertIn("deterministic planning",plan.notes[0])
+        with self.assertRaises(PlanningError):
+            plan_question("Explain NIM for Alpha Bank Q1 FY26",db=self.db,api=api)
+        api.chat.return_value={"message":{"content":"{}"}}
+        with self.assertRaises(PlanningError):
+            plan_question("Explain NIM for Alpha Bank Q1 FY26",db=self.db,api=api)
+        with patch("rag_v3.search.client",side_effect=ConnectionError), patch("rag_v3.query.collect_documents") as collect:
+            with self.assertRaises(PlanningError):
+                answer_question("NIM for Alpha Bank Q1 FY26",db=self.db)
+            collect.assert_not_called()
+        with patch("rag_v3.search.client") as factory:
+            with self.assertRaises(PlanningError):
+                answer_question("NIM for Alpha Bank Q1 FY26",db=self.db,llm=False)
+            factory.assert_not_called()
 
     @patch("rag_v3.query.read_evidence")
     @patch("rag_v3.reader.client")
@@ -148,7 +189,7 @@ class QueryRegression(unittest.TestCase):
     def test_multi_company_research_synthesizes_and_retains_subanswers(self,planner,client,reader):
         # No live LLM or vector model is required for this routing regression.
         reader.side_effect=lambda q,docs,**opts: "Reported evidence " + reference(docs[0])
-        planner.return_value.chat.return_value={"message":{"content":'{"companies":["ALPHA","BETA"],"sub_questions":["management commentary"]}'}}
+        planner.return_value.chat.return_value=model_response(["ALPHA","BETA"],research=["management commentary"])
         client.return_value.chat.return_value={"message":{"content":"synthesis without valid citation"}}
         result=answer_question("Explain the latest earnings call for Alpha Bank and Beta Bank",db=self.db,
                                llm=True,show_retrieval=False,model="qwen3:14b",audit=True)
@@ -161,7 +202,7 @@ class QueryRegression(unittest.TestCase):
 @unittest.skipUnless(DATABASE.exists() and (ROOT/'ICICIBANK_documents'/'ICICI Bank Investor Presentation Q1 FY26.pdf').exists(),"Local bank reports required")
 class RealBankComparison(unittest.TestCase):
     def test_real_peer_matrix(self):
-        frame=query_frame("Compare NIM, ROE, ROA and Gross NPA across KVB, CUB and ICICI Bank Q1-Q2 FY26 and rank them")
+        frame=query_frame("Compare NIM, ROE, ROA and Gross NPA across KVB, CUB and ICICI Bank Q1-Q2 FY26 and rank them",model_response(["KVB","CUB","ICICIBANK"],["nim","roe","roa","gnpa"]))
         self.assertEqual(len(frame),24)
         self.assertEqual(frame.base.notna().sum(),24)
         target=frame[(frame.company=="ICICIBANK")&(frame.metric=="GNPA")&(frame.period=="Q1 FY2026")].iloc[0]
@@ -170,7 +211,7 @@ class RealBankComparison(unittest.TestCase):
 
     @unittest.skipUnless((ROOT/'AUROPHARMA_documents'/'Aurobindo Pharma Annual Report 2025-2026.pdf').exists(),"Local Aurobindo report required")
     def test_latest_statement_spreads(self):
-        frame=query_frame("What is the latest balance sheet for Aurobindo Pharma?")
+        frame=query_frame("What is the latest balance sheet for Aurobindo Pharma?",model_response(["AUROPHARMA"],statements=["balance_sheet"]))
         self.assertEqual(set(frame.source),{"Aurobindo Pharma Annual Report 2025-2026.pdf"})
         self.assertEqual(set(frame.location),{"p. 155","p. 201"})
         self.assertIn("2026-03-31",set(frame.period))

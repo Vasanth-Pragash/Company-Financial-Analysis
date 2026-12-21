@@ -3,6 +3,7 @@
 import hashlib
 import tempfile
 import unittest
+from test import model_response, planned_call
 from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
@@ -191,7 +192,7 @@ class LocalIndex(unittest.TestCase):
 
         api = factory.return_value
         retrieval.return_value = api
-        api.chat.return_value = {"message":{"content":"{}"}}
+        api.chat.return_value = model_response(["TEST"],["margin"])
         api.list.return_value = {"models": [{"model": "nomic-embed-text", "digest": "revision-a"}]}
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
@@ -238,7 +239,7 @@ class LocalIndex(unittest.TestCase):
         from rag_v3.store import connect
         api = factory.return_value
         retrieval.return_value = api
-        api.chat.return_value = {"message":{"content":"{}"}}
+        api.chat.return_value = model_response(["TEST"],["margin"])
         api.list.return_value = {"models": [{"model": "nomic-embed-text", "digest": "test-digest"}]}
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
@@ -312,7 +313,7 @@ class LocalIndex(unittest.TestCase):
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         api.chat.return_value = {"message": {"content": "Test response [TEST | sample.csv | CSV] [TEST | extra.txt | text]"}}
         retrieval_api.return_value = search_api.return_value
-        search_api.return_value.chat.return_value = {"message":{"content":"{}"}}
+        search_api.return_value.chat.return_value = model_response(["TEST"],research=["Summarize the financial report"])
         search_api.return_value.list.return_value = {"models": [{"model": "nomic-embed-text:latest", "digest": "test-digest"}]}
         search_api.return_value.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         search_api.return_value.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
@@ -353,7 +354,7 @@ class ReportTests(unittest.TestCase):
         api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
         api.chat.side_effect = [
             {"message": {"content": '{"choice": 1}'}},
-            {"message": {"content": '{"companies":["DEMO"]}'}},
+            model_response(["DEMO"],research=["Summarize financial performance"]),
             {"message": {"content": "Revenue was 78 million [DEMO | test.txt | text]"}},
             RuntimeError("Test the vision fallback"),
             {"message": {"content": "Balance Sheet 31.03.2025 Capital 161 02 49 Schedule 1"}},
@@ -381,7 +382,8 @@ class ReportTests(unittest.TestCase):
 
     def test_workbook(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = answer_question("Write all three statements to Excel", files=REPORT,
+            path = planned_call(answer_question,"Write all three statements to Excel",
+                                   model_response(["KVB"],statements=list(STATEMENTS),export=True),files=REPORT,
                                    excel=Path(folder) / "test.xlsx")
             book = load_workbook(path)
             self.assertEqual(book["Balance Sheet"]["E4"].value, 1610249)
@@ -395,7 +397,7 @@ class ReportTests(unittest.TestCase):
         api.show.return_value = {}
         api.list.return_value = {"models":[{"model":"qwen3-vl:8b"}]}
         api.chat.return_value = {"message": {"content": f"Test response [KVB | {REPORT} | p. 199]"}}
-        planner.return_value.chat.return_value = {"message":{"content":"{}"}}
+        planner.return_value.chat.return_value = model_response(["KVB"],research=["Inspect original image"])
         ask("Inspect the original image on page 199", files=REPORT, pages=199)
         payload = api.chat.call_args.kwargs["messages"][1]
         self.assertTrue(payload["images"][0].startswith(b"\x89PNG"))

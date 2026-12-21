@@ -3,15 +3,20 @@ import json
 import re
 import unittest
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pandas as pd
 
 from rag_v3.calculation import (
     Quantity, bind_inputs, calculation_result, check_statement_balance, evaluate_formula, validate_recipe,
 )
 from rag_v3.query import answer_question
+from rag_v3.metrics import RULES, metric_name
 from rag_v3.query_plan import plan_question
 from rag_v3.store import DATABASE, pages
 from rag_web.context import resolve_question
+from test import model_response, planned_call
+from rag_web.presentation import references
 
 
 def spec(description, statement, period="current", aggregation="single"):
@@ -111,6 +116,31 @@ class ArithmeticTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_recipe(recipe)
 
+    def test_intermediate_chain_and_named_output_references(self):
+        recipe = {**ROIC_RECIPE, "intermediates": {
+            "ebit": "pbt + finance", "tax_rate": "tax / pbt",
+            "nopat": "EBIT * (1 - tax_rate)", "invested_capital": "equity + debt - cash",
+        }, "outputs": [{"name":"ROIC", "expression":"NOPAT / invested_capital", "unit":"percent"}]}
+        inputs, outputs = validate_recipe(recipe)
+        self.assertEqual(set(inputs), set(ROIC_RECIPE["inputs"]))
+        self.assertNotIn("NOPAT", outputs[0]["expression"])
+        values = {key:Quantity(Decimal(value), (("INR",1),)) for key,value in
+                  zip(inputs, [100,10,20,200,50,25])}
+        self.assertAlmostEqual(evaluate_formula(outputs[0]["expression"], values).value,
+                               Decimal(88)/Decimal(225), places=25)
+        recipe = {**recipe, "intermediates": {"nopat":"invested_capital", "invested_capital":"nopat"}}
+        with self.assertRaisesRegex(ValueError,"Circular"):
+            validate_recipe(recipe)
+        # Independently displayed components can be reused in a final ratio.
+        recipe = {**ROIC_RECIPE, "outputs": [
+            {"name":"NOPAT", "expression":"(pbt+finance)*(1-tax/pbt)", "unit":"currency"},
+            {"name":"Invested capital", "expression":"equity+debt-cash", "unit":"currency"},
+            {"name":"ROIC", "expression":"nopat / invested_capital", "unit":"percent"},
+        ]}
+        _, outputs = validate_recipe(recipe)
+        self.assertAlmostEqual(evaluate_formula(outputs[-1]["expression"], values).value,
+                               Decimal(88)/Decimal(225), places=25)
+
     def test_sum_does_not_silently_omit_unverified_component(self):
         inputs = {"debt": spec("Total borrowings", "balance_sheet", aggregation="sum")}
         row = {"statement": "balance_sheet", "period": "2026-03-31", "unit": "INR",
@@ -146,7 +176,7 @@ class RealReportTests(unittest.TestCase):
 
     def test_roic_real_report_rows_and_source_links(self):
         question = "Calculate ROIC for Aurobindo and Sun Pharma using the latest annual reports, consolidated."
-        plan = plan_question(question, db=DATABASE, llm=False)
+        plan = planned_call(plan_question,question,model_response(["AUROPHARMA","SUNPHARMA"],calculation="Calculate ROIC"),db=DATABASE)
         frames = []
         text = calculation_result(plan, self.docs, db=DATABASE, model="test", context=16384,
                                   progress=lambda *_: None, api=MockSelector(ROIC_RECIPE), on_data=frames.append)
@@ -164,9 +194,51 @@ class RealReportTests(unittest.TestCase):
         self.assertIn("p. 201", text)
         self.assertIn("p. 242", text)
 
+    def test_invalid_formula_repaired_and_sources_preserved(self):
+        # Reproduce the observed planner failure without assuming we know the
+        # exact raw model response (the old app did not retain it).
+        bad_recipe = {**ROIC_RECIPE, "outputs": [
+            {"name":"ROIC", "expression":"nopat / invested_capital", "unit":"percent"},
+        ]}
+        class RepairSelector(MockSelector):
+            def __init__(self, repairs):
+                super().__init__({**bad_recipe, "intermediates": {
+                    "nopat": "(pbt + finance) * (1 - tax / pbt)",
+                    "invested_capital": "equity + debt - cash",
+                }})
+                self.repairs = repairs
+                self.attempts = 0
+            def chat(self, **kwargs):
+                payload = json.loads(kwargs["messages"][-1]["content"])
+                if "rows" not in payload:
+                    self.attempts += 1
+                    if self.attempts == 1 or not self.repairs:
+                        return {"message":{"content":json.dumps(bad_recipe)}}
+                    assert "Undeclared formula variable" in payload["validation_error"]
+                return super().chat(**kwargs)
+
+        plan = planned_call(plan_question,"Calculate ROIC for Sun Pharma from the latest annual report",
+                             model_response(["SUNPHARMA"],calculation="Calculate ROIC"),db=DATABASE)
+        for repairs in (True, False):
+            selector, audits = RepairSelector(repairs), []
+            text = calculation_result(plan, self.docs, db=DATABASE, model="test", context=16384,
+                                      progress=lambda *_: None, api=selector, on_audit=audits.append)
+            self.assertEqual(selector.attempts, 2)
+            self.assertIn("Undeclared formula variable: nopat", "\n".join(audits))
+            self.assertIn("Sun Pharma Annual Report 2025-2026.pdf | p. 242", "\n".join(audits))
+            # The GUI resolves its source panel from the answer plus audit.
+            resolved = references(text+"\n"+"\n".join(audits),DATABASE)
+            self.assertTrue(any(r["company"]=="SUNPHARMA" and r["location"]=="p. 242" for r in resolved))
+            if repairs:
+                self.assertIn("ROIC: 15.12%", text)
+            else:
+                self.assertIn("after a repair attempt", text)
+                self.assertIn("not proof", text)
+                self.assertIn("not yet verified as calculation inputs", text)
+
     def test_dupont_reconciles(self):
-        plan = plan_question("Perform a DuPont analysis of Aurobindo and Sun Pharma using latest annual reports",
-                             db=DATABASE, llm=False)
+        plan = planned_call(plan_question,"Perform a DuPont analysis of Aurobindo and Sun Pharma using latest annual reports",
+                             model_response(["AUROPHARMA","SUNPHARMA"],calculation="DuPont analysis"),db=DATABASE)
         frames = []
         calculation_result(plan, self.docs, db=DATABASE, model="test", context=16384,
                            progress=lambda *_: None, api=MockSelector(DUPONT_RECIPE), on_data=frames.append)
@@ -177,17 +249,104 @@ class RealReportTests(unittest.TestCase):
             self.assertAlmostEqual(factors["NET PROFIT MARGIN"] * factors["ASSET TURNOVER"] *
                                    factors["EQUITY MULTIPLIER"], factors["ROE"], places=12)
 
+    def test_quarterly_calculation_does_not_substitute_annual_statements(self):
+        plan = planned_call(plan_question,"Calculate ROTA for Sun Pharma using the latest quarter",
+                            model_response(["SUNPHARMA"],calculation="Calculate latest quarter ROTA"),db=DATABASE)
+        api = Mock()
+        text = calculation_result(plan, self.docs, db=DATABASE, model="test", context=16384,
+                                  progress=lambda *_: None, api=api)
+        self.assertIn("supports full fiscal years", text)
+        api.chat.assert_not_called()
+
+    def test_model_plans_unregistered_ratio_and_mixed_research(self):
+        # The user does not need to say "calculate" or add a registry entry.
+        recipe = {
+            "status": "calculate",
+            "assumptions": ["EBIT divided by average total assets."],
+            "inputs": {**{k: ROIC_RECIPE["inputs"][k] for k in ("pbt", "finance")},
+                       **{k: DUPONT_RECIPE["inputs"][k] for k in ("assets", "assets_prior")}},
+            "outputs": [{"name": "ROTA", "expression": "(pbt + finance) / ((assets + assets_prior) / 2)",
+                         "unit": "percent"}],
+        }
+        self.assertNotIn(metric_name("ROTA"), RULES)
+        for research_questions in ([], ["Explain what the ratio indicates about asset efficiency."]):
+            with self.subTest(research=research_questions):
+                planner = Mock()
+                planner.chat.return_value = {"message": {"content": json.dumps({
+                    "companies": ["SUNPHARMA"], "reported_metrics": [],
+                    "calculation": "Derive ROTA from EBIT and average total assets.",
+                    "research_questions": research_questions, "statements": [], "clarification": "",
+                })}}
+                frames, audits = [], []
+                with patch("rag_v3.search.client", return_value=planner), \
+                     patch("rag_v3.calculation.client", return_value=MockSelector(recipe)), \
+                     patch("rag_v3.query.retrieval_run", return_value={"selections": []}), \
+                     patch("rag_v3.query.research", return_value="Asset efficiency analysis.") as reader:
+                    question = "What is ROTA for Sun Pharma using its latest annual report?"
+                    if research_questions:
+                        question += " Explain what it indicates about asset efficiency."
+                    text = answer_question(question, db=DATABASE, model="test", show_retrieval=False,
+                                           on_data=frames.append, on_audit=audits.append)
+                planner.chat.assert_called_once()
+                self.assertEqual(len(frames), 1)
+                row = frames[0].iloc[0]
+                expected = (Decimal("151188.8") + Decimal("3389.1")) / (
+                    (Decimal("1087852.2") + Decimal("921005.8")) / 2)
+                self.assertEqual(row.metric, "ROTA")
+                self.assertAlmostEqual(row.base, expected, places=12)
+                self.assertIn("p. 240", row.source)
+                self.assertIn("p. 242", row.source)
+                self.assertIn("not presented as directly reported", text)
+                self.assertIn("Model-directed plan: yes", "\n".join(audits))
+                if research_questions:
+                    self.assertIn("Asset efficiency analysis.", text)
+                    self.assertEqual(reader.call_args.kwargs["resolved"].iloc[0].base, row.base)
+                else:
+                    reader.assert_not_called()
+
+    def test_missing_unregistered_reported_metric_can_be_derived(self):
+        planner = Mock()
+        metric = "Operating earnings to asset base"
+        planner.chat.return_value = {"message": {"content": json.dumps({
+            "companies": ["SUNPHARMA"],
+            "reported_metrics": [{"name": metric, "unit_kind": "any"}],
+            "calculation": "", "research_questions": [], "statements": [],
+        })}}
+        recipe = {"status": "calculate",
+                  "inputs": {**{k: ROIC_RECIPE["inputs"][k] for k in ("pbt", "finance")},
+                             **{k: DUPONT_RECIPE["inputs"][k] for k in ("assets", "assets_prior")}},
+                  "outputs": [{"name": metric, "expression": "(pbt + finance) / ((assets + assets_prior) / 2)",
+                               "unit": "percent"}]}
+        # Even a missing metric without a known ratio unit can reach the
+        # arbitrary-formula engine. It stays distinct from a reported value.
+        frames = []
+        with patch("rag_v3.search.client", return_value=planner), \
+             patch("rag_v3.calculation.client", return_value=MockSelector(recipe)), \
+             patch("rag_v3.query.retrieval_run", return_value={"selections": []}), \
+             patch("rag_v3.query.recover_missing_metrics", return_value=pd.DataFrame()):
+            text = answer_question(f"What is {metric} for Sun Pharma in FY2026 using its annual report?",
+                                   db=DATABASE, model="test", show_retrieval=False, on_data=frames.append)
+        self.assertIn("Calculated financial analysis", text)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(len(frames[0]), 2)
+        self.assertEqual(frames[0].base.notna().sum(), 1)
+        self.assertIn("calculated from reported inputs", set(frames[0].status))
+
     def test_followup_formula_and_query_routes_to_calculation(self):
         previous = "Compare ROIC for Aurobindo Pharma and Sun Pharma in FY2026"
         formula = "Calculate using the latest annual reports.\nROIC = EBIT * (1+tax rate)/(equity+debt-cash)"
         history = [{"role":"assistant","status":"complete","standalone":previous,"content":"Not verified"}]
-        question, clarification = resolve_question(formula,history,db=DATABASE,model="test",llm=False)
+        api = Mock()
+        api.chat.return_value = {"message":{"content":json.dumps({"question":"Calculate for AUROPHARMA and SUNPHARMA. "+formula,"clarification":""})}}
+        question, clarification = resolve_question(formula,history,db=DATABASE,model="test",api=api)
         self.assertEqual(clarification,"")
         self.assertIn(formula, question)
         self.assertIn("AUROPHARMA", question)
         self.assertIn("SUNPHARMA", question)
         ask = {"status":"clarify", "clarification":"Did you intend (1 - tax rate) or (1 + tax rate)?"}
-        with patch("rag_v3.calculation.client", return_value=MockSelector(ask)):
+        planner = Mock()
+        planner.chat.return_value = model_response(["AUROPHARMA","SUNPHARMA"],calculation="Calculate ROIC using supplied formula")
+        with patch("rag_v3.search.client", return_value=planner), patch("rag_v3.calculation.client", return_value=MockSelector(ask)):
             text = answer_question(question, db=DATABASE, model="test", show_retrieval=False)
         self.assertEqual(text, ask["clarification"])
 

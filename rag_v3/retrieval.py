@@ -42,7 +42,7 @@ def tasks_for(plan, missing=None):
                 elif plan.statements:
                     for s in plan.statements:
                         tasks.append(RetrievalTask(company, s.replace("_", " ") + " " + p, "", p))
-        if plan.narrative and plan.metrics:
+        if plan.narrative and plan.metrics and not (plan.model_planned and plan.research_facets):
             # Numeric retrieval favours tables. Driver research instead needs
             # contemporary commentary for each company, metric and period.
             # A single broad peer question can otherwise surface old reports.

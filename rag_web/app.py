@@ -263,9 +263,8 @@ async def document_list(request):
 
 def document_ingestion_options(defaults):
     """Use the normal selective ingestion policy, not chat retrieval settings."""
-    enabled = defaults.get('llm',True)
-    options = {'semantic':enabled,'vision':'auto' if enabled else 'off',
-               'embed_model':defaults.get('embed_model') if enabled else None,
+    options = {'semantic':True,'vision':'auto',
+               'embed_model':defaults.get('embed_model'),
                'vector_backend':defaults.get('vector_backend','chroma')}
     if defaults.get('vision_model'):
         options['vision_models']=[defaults['vision_model']]
@@ -343,6 +342,7 @@ def make_app(*, db=DATABASE, data_dir=ROOT/"web_data", defaults=None, worker=Tru
     app = web.Application(middlewares=[local_security],client_max_size=64*1024)
     app[DB],app[DATA_DIR] = Path(db),Path(data_dir)
     app[DEFAULTS] = {**DEFAULT_SETTINGS,**(defaults or {})}
+    app[DEFAULTS].pop("llm",None)
     app[INDEX_LOCK],app[SOURCE_ROOT] = asyncio.Lock(),Path(source_root)
     app[STORE] = ChatStore(app[DATA_DIR]/"conversations.sqlite")
     app.add_routes([
@@ -380,11 +380,10 @@ def main():
                         help="Maximum original-page vision calls per unresolved question (default: 3; 0 disables).")
     parser.add_argument("--db",type=Path,default=DATABASE,help="Path to an existing financial index.")
     parser.add_argument("--data-dir",type=Path,default=ROOT/"web_data",help="Private chat and download directory.")
-    parser.add_argument("--no-llm",action="store_true",help="Use deterministic planning/retrieval only.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     defaults = {"model":args.model,"vision_model":args.vision_model,"embed_model":args.embedding_model,"vector_backend":args.vector_backend,
-                "context":args.context,"top_files":args.top_files,"top_k":args.top_k,"llm":not args.no_llm,
+                "context":args.context,"top_files":args.top_files,"top_k":args.top_k,
                 "fallback_full_files":args.fallback_full_files,"fallback_full_scan":args.fallback_full_scan,
                 "fallback_vision_pages":args.fallback_vision_pages}
     web.run_app(make_app(db=args.db,data_dir=args.data_dir,defaults=defaults),host="127.0.0.1",port=args.port)

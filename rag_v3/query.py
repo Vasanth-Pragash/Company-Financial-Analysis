@@ -16,25 +16,23 @@ from .comparison import (
     formula_inputs,
     recover_split_date_ratios,
     rule_for,
-    wants_rank,
 )
-from .calculation import calculation_result, wants_calculation
+from .calculation import calculation_result
 from .excel import export_excel
 from .layout_recovery import recover_statement_spreads
 from .lookup import lookup, metric_name
 from .metric_recovery import choose_vision_model, recover_missing_metrics
-from .metrics import defined_ratio, metric_rule
+from .metrics import defined_ratio
 from .query_plan import (
     contains,
     document_periods,
-    facet_kind,
     file_type,
     missing_facets,
     period_sort,
     plan_question,
+    require_model,
     query_periods,
     question_parts,
-    within_business_question,
 )
 from .reader import batches, citations_in, read_evidence, reference, SYSTEM
 from .research_evidence import brief_markdown, driver_excerpts, research_brief
@@ -122,7 +120,10 @@ def inspect_retrieval(question, company=None, *, files=None, db=DATABASE, top_fi
                       top_k=8, embed_model="nomic-embed-text", vector_backend="chroma", model="qwen3:14b",
                       llm=True, progress=print, rerank_model=None, **filters):
     """Inspect the same independent retrieval shots used for research, without answering."""
-    plan = plan_question(question,company=company,files=files,db=db,llm=llm,model=model,**filters)
+    require_model(llm)
+    plan = plan_question(question,company=company,files=files,db=db,model=model,**filters)
+    if plan.clarification:
+        raise LookupError(plan.clarification)
     docs = collect_documents(plan,db)
     result = retrieval_run(plan,docs,db=db,llm=llm,top_files=top_files,top_k=top_k,embed_model=embed_model,
                            vector_backend=vector_backend,progress=progress,rerank_model=rerank_model)
@@ -169,7 +170,7 @@ def structured_context(resolved, company):
                      for r in known.itertuples())
 
 
-def research(question, retrieved, *, model, context, overflow, progress, vision_model="auto", llm=True, resolved=None, audit=False, on_audit=None):
+def research(question, retrieved, *, model, context, overflow, progress, vision_model="auto", resolved=None, audit=False, on_audit=None):
     """Map independent focused retrieval results, then synthesize cited subanswers."""
     selections = retrieved["selections"]
     docs = unique_pages(selections)
@@ -186,7 +187,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
     vision = False
     image_note = ""
     if plan.inspect_images:
-        if llm and vision_model and vision_model != "off":
+        if vision_model and vision_model != "off":
             try:
                 from .reader import client
                 selected_model = choose_vision_model(client(),vision_model)
@@ -253,26 +254,25 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
         guard += f" Discuss only {company}; never claim that another company's figures or reports are missing. Separate actual results from guidance and forecast."
         progress(f"Reading {company}: {len(subquestions)} subquestions, {len(selected)} pages")
         answer = ""
-        reason = "Local language model disabled." if not llm else "Model did not identify sufficient cited commentary."
+        reason = "Model did not identify sufficient cited commentary."
         try:
-            if llm:
-                answer = read_evidence(focused,selected,vision=vision,model=reader_model,
+            answer = read_evidence(focused,selected,vision=vision,model=reader_model,
+                                   context=context,overflow=overflow,progress=progress,
+                                   task_suffix=guard,research_mode=broad_research,on_audit=on_audit)
+            if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
+                progress(f"{company}: retrying reading with strict company scope and citation requirements.")
+                retry_docs=selected
+                if broad_research:
+                    _,focused_docs=research_brief(group,plan.research_facets,company,reference)
+                    if focused_docs:
+                        retry_docs=focused_docs
+                answer = read_evidence(focused,retry_docs,vision=vision,model=reader_model,
                                        context=context,overflow=overflow,progress=progress,
-                                       task_suffix=guard,research_mode=broad_research,on_audit=on_audit)
-                if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
-                    progress(f"{company}: retrying reading with strict company scope and citation requirements.")
-                    retry_docs=selected
-                    if broad_research:
-                        _,focused_docs=research_brief(group,plan.research_facets,company,reference)
-                        if focused_docs:
-                            retry_docs=focused_docs
-                    answer = read_evidence(focused,retry_docs,vision=vision,model=reader_model,
-                                           context=context,overflow=overflow,progress=progress,
-                                           task_suffix=guard+" Use ONLY exact supplied [company | file | location] labels. Do not discuss any peer, even to state its data is missing.",
-                                           research_mode=broad_research,on_audit=on_audit)
-                if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
-                    reason = "Model response lacked valid company-scoped citations or discussed other companies."
-                    answer = ""
+                                       task_suffix=guard+" Use ONLY exact supplied [company | file | location] labels. Do not discuss any peer, even to state its data is missing.",
+                                       research_mode=broad_research,on_audit=on_audit)
+            if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
+                reason = "Model response lacked valid company-scoped citations or discussed other companies."
+                answer = ""
         except Exception as error:
             if overflow == "raise" and isinstance(error, ValueError):
                 raise
@@ -307,7 +307,8 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                 if denied_evidence:
                     reason = "Model claimed evidence was absent despite relevant source commentary."
                     answer = ""
-                answer = (answer+"\n\n" if answer else "") + (excerpts if broad_research else
+                answer = (answer+"\n\n" if answer else
+                          "**Model analysis incomplete.** These retrieved source excerpts are provided for verification, not as a completed model interpretation.\n\n") + (excerpts if broad_research else
                     "**Relevant source commentary** (direct excerpts; the filing period is shown, not an inferred causal attribution):\n\n"+excerpts)
             elif not answer:
                 answer = "The model analysis could not be completed; this does not establish that the retrieved reports lack evidence. Inspect the cited pages for further analysis."
@@ -324,7 +325,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                 gaps=[s for s in group if s["task"].facet in {f.question for f in outstanding}]
                 gap_docs=unique_pages(gaps)
                 extra=""
-                if llm and gap_docs:
+                if gap_docs:
                     try:
                         extra=read_evidence("Answer only these unanswered parts for "+company+":\n"+
                             "\n".join(f.question for f in outstanding),gap_docs,vision=vision,
@@ -353,7 +354,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
         combined = list(batches(notes, max(1024,context-4096-len((question+facts).encode()))))
         final = "\n\n".join(f"### {name}\n{note}" for name,note in notes)
         note_refs = set().union(*(citations_in(note) for _,note in notes))
-        if llm and len(combined)==1 and len((question+facts).encode())<context//2 and all(supported_citations(note,docs,verified_refs[name]) for name,note in notes):
+        if len(combined)==1 and len((question+facts).encode())<context//2 and all(supported_citations(note,docs,verified_refs[name]) for name,note in notes):
             try:
                 api = client()
                 response = api.chat(model=model or "qwen3:14b",messages=[{"role":"system","content":SYSTEM},
@@ -383,8 +384,9 @@ def answer_question(question, company=None, *, files=None, excel=None,
                     annual_only=False, include_nonactual=False, on_data=None,
                     fallback_full_files=1, fallback_full_scan=False, fallback_vision_model="auto",
                     fallback_vision_pages=3,
-                    metric_overrides=None, audit=False, on_audit=None):
+                    metric_overrides=None, audit=False, on_audit=None, export_destination=None):
     """Answer naturally; on_data receives the same verified tables used in the answer."""
+    require_model(llm)
     if overflow not in {"batch","raise"}:
         raise ValueError("Choose overflow=batch or raise.")
     if not isinstance(fallback_full_files,int) or fallback_full_files<0:
@@ -394,20 +396,25 @@ def answer_question(question, company=None, *, files=None, excel=None,
     if not show_retrieval:
         progress = lambda *args: None
     start=perf_counter()
-    question, explicit_formulas = defined_ratio(question)
+    progress("Interpreting question with the local language model")
     plan = plan_question(question,company=company,files=files,db=db,metrics=metrics,periods=periods,
                          statements=statements,scope=scope,pages=pages,annual_only=annual_only,
-                         llm=llm,model=model or "qwen3:14b")
-    plan.metric_overrides = {**explicit_formulas,**{metric_name(name):fields for name,fields in (metric_overrides or {}).items()}}
-    qualitative_criterion = any(facet_kind(part) in {"risk","drivers","business_mix"} for part in question_parts(question))
-    explicit_calculation = wants_calculation(question) and not explicit_formulas and not metric_overrides
-    if not explicit_calculation and re.search(r"\b(?:rank|ranked|ranking)\b",question,re.I) and not within_business_question(question) and not plan.metrics and not plan.statements and not qualitative_criterion:
-        return "Which metric or qualitative criterion should I rank the companies by, and for which reporting period?"
+                         model=model or "qwen3:14b",context=context)
+    _, explicit_formulas = defined_ratio(question)
+    plan.metric_overrides.update({**explicit_formulas,**{metric_name(name):fields for name,fields in (metric_overrides or {}).items()}})
+    if plan.clarification:
+        return plan.clarification
+    # Preserve the explicit quoted-ratio API even when the model's plan uses
+    # a different description or calls it a derived metric.
+    if explicit_formulas:
+        plan.metrics = list(dict.fromkeys([*plan.metrics,*explicit_formulas]))
+    explicit_calculation = bool(plan.calculation_request) and not explicit_formulas
+    export_requested = bool(excel or plan.export_requested)
     for metric in plan.metrics: rule_for(plan,metric)
     final_plan = None
     inputs, formulas = formula_inputs(plan)
     if formulas:
-        if excel or re.search(r"\b(?:excel|xlsx)\b",question,re.I):
+        if export_requested:
             raise ValueError("Custom ratio calculations currently support chat and structured data output, not direct workbook export.")
         final_plan = plan
         plan = replace(plan,metrics=inputs,comparison=True)
@@ -417,26 +424,45 @@ def answer_question(question, company=None, *, files=None, excel=None,
     if on_audit is not None:
         on_audit(f"### Query planning\n{perf_counter()-start:.1f}s to resolve the research scope and load indexed source metadata. "
                  f"Companies: {', '.join(plan.companies)}; metrics: {', '.join(plan.metrics) or 'none'}; "
-                 f"periods: {', '.join(plan.periods) or 'inferred'}; {len(docs)} eligible pages. " + " ".join(plan.notes))
+                 f"periods: {', '.join(plan.periods) or 'inferred'}; {len(docs)} eligible pages. "
+                 "Model-directed plan: yes."
+                 + (f" Calculation objective: {plan.calculation_request}." if plan.calculation_request else "")
+                 + (" Research: "+"; ".join(f.question for f in plan.research_facets)+"." if plan.research_facets else "")
+                 + " " + " ".join(plan.notes))
     # A formula or decomposition is a different task from a reported KPI
     # lookup, even when the words in its denominator match indexed metrics.
+    calculated_frames = []
+    calculated_answer = ""
     calculation_options = dict(db=db,model=model,context=context,progress=progress,
-                               on_data=on_data,on_audit=on_audit)
-    if explicit_calculation and llm and final_plan is None:
-        if excel or re.search(r"\b(?:excel|xlsx)\b",question,re.I):
+                               on_data=calculated_frames.append,on_audit=on_audit)
+
+    def combined_data(reported=None):
+        frames = ([reported] if reported is not None else []) + calculated_frames
+        return pd.concat(frames,ignore_index=True) if len(frames)>1 else frames[0] if frames else None
+
+    def publish_data(reported=None):
+        frame = combined_data(reported)
+        if frame is not None and on_data is not None:
+            on_data(frame)
+        return frame
+
+    if explicit_calculation and final_plan is None:
+        if export_requested:
             return "Derived financial calculations currently support chat and data output, not direct Excel export."
         calculated = calculation_result(plan,docs,**calculation_options)
         if calculated is not None:
-            return calculated
-    elif (explicit_calculation and not llm and final_plan is None
-          and (not plan.metrics or re.search(r"=|\b(?:du\s*pont|formula|decompos\w*)\b",question,re.I))):
-        return ("Natural-language formulas and decompositions require the local language model "
-                "to identify the formula and source inputs. Enable it, or use the existing explicit two-input ratio syntax.")
+            # A model-planned calculation and ordinary evidence research may
+            # both be needed. Preserve the numerical results for the reader
+            # rather than returning early and discarding the other requests.
+            if not (plan.metrics or plan.statements or plan.narrative):
+                publish_data()
+                return calculated
+            calculated_answer = calculated
     comparison = bool(plan.metrics and not plan.statements)
     if comparison:
         plan.comparison = True
-    if excel or re.search(r"\b(?:excel|xlsx)\b",question,re.I):
-        output = excel or datetime.now().strftime("Financials_%Y%m%d_%H%M%S.xlsx")
+    if export_requested:
+        output = excel or export_destination or datetime.now().strftime("Financials_%Y%m%d_%H%M%S.xlsx")
         if plan.latest:
             latest = structured(plan,docs,db,include_nonactual)
             if latest.empty:
@@ -447,7 +473,7 @@ def answer_question(question, company=None, *, files=None, excel=None,
                             statements=plan.statements,metrics=None if plan.statements else plan.metrics,
                             periods=plan.periods,scope=plan.scope,include_nonactual=include_nonactual)
     data = structured(plan,docs,db,include_nonactual)
-    options = dict(db=db,llm=llm,top_files=top_files,top_k=top_k,
+    options = dict(db=db,llm=True,top_files=top_files,top_k=top_k,
                    embed_model=embed_model,vector_backend=vector_backend,progress=progress,rerank_model=rerank_model,on_audit=on_audit)
     if comparison:
         fiscal = {p["company"]:p["fiscal_end"] for p in docs}
@@ -470,23 +496,38 @@ def answer_question(question, company=None, *, files=None, excel=None,
         if not missing.empty:
             gap_retrieval = retrieval_run(plan,docs,tasks=tasks_for(plan,missing),**options)
             recovered = recover_missing_metrics(gap_retrieval,docs,model=model,context=context,
-                            llm=llm,progress=progress,full_files=fallback_full_files,
+                            llm=True,progress=progress,full_files=fallback_full_files,
                             full_scan=fallback_full_scan,vision_model=fallback_vision_model,
                             vision_pages=fallback_vision_pages)
             if not recovered.empty:
                 data = pd.concat([data,recovered],ignore_index=True)
                 result = compare(plan,data,fiscal,requested_periods=result.attrs["periods"])
                 progress(f"Reconciled source evidence: {len(missing)-int(result.base.isna().sum())} additional metric cells.")
-        # If ordinary lookup and original-source recovery found no ratio, ask
-        # whether it can be derived, rather than declaring the evidence absent.
-        # Do not replace actual reported values or a reported-only request.
-        if (llm and final_plan is None and not explicit_calculation and not plan.narrative
-                and result.base.isna().all() and len(plan.metrics)==1
-                and metric_rule(plan.metrics[0]).unit_kind in {"percent","ratio","multiple"}
+        # Let the model decide whether unseen/missing metrics are derivable.
+        # This is independent of metric aliases, units, or the number of
+        # requested measures. Keep reported and calculated values distinct.
+        already_calculated = {metric_name(name) for frame in calculated_frames for name in frame["metric"]}
+        unresolved_metrics = list(dict.fromkeys(name for name in result.loc[result.base.isna(),"metric"]
+                                                if metric_name(name) not in already_calculated))
+        if (final_plan is None and unresolved_metrics
                 and not re.search(r"\b(?:reported|as.disclosed|published)\b",question,re.I)):
-            calculated = calculation_result(plan,docs,**calculation_options,fallback=True)
-            if calculated is not None:
-                return calculated
+            # Restrict fallback to unresolved reported metrics, not all the
+            # user's questions or already computed formula outputs. Do not
+            # quietly switch an explicitly quarterly request to annual data.
+            observed_periods = [p for p in result.attrs["periods"] if p!="Unresolved period"]
+            fallback_periods = plan.periods or observed_periods
+            if not fallback_periods or all(re.fullmatch(r"FY\d{4}",p) for p in fallback_periods):
+                if gap_retrieval and on_audit is not None:
+                    on_audit("### Pages checked for directly reported metrics before attempting calculation\n"
+                             + source_list(unique_pages(gap_retrieval["selections"])))
+                objective = ("Consider deriving only these unresolved requested metrics: "
+                             + ", ".join(unresolved_metrics)
+                             + ". Use a consistent definition for all requested companies and periods; "
+                               "return reported if they cannot usefully be derived from financial statements.")
+                fallback_plan = replace(plan,calculation_request=objective,periods=fallback_periods)
+                calculated = calculation_result(fallback_plan,docs,**calculation_options,fallback=True)
+                if calculated is not None:
+                    calculated_answer = "\n\n".join(filter(None,[calculated_answer,calculated]))
         if final_plan is not None:
             derived = calculated_rows(final_plan,result,formulas)
             data = pd.concat([data,derived],ignore_index=True)
@@ -494,9 +535,10 @@ def answer_question(question, company=None, *, files=None, excel=None,
             result = compare(plan,data,fiscal,requested_periods=result.attrs["periods"])
         result.attrs["plan"] = plan
         # Tables, numerical ranks and UI charts must all see the final frame.
-        if on_data is not None:
-            on_data(result)
+        resolved = publish_data(result)
         answer = comparison_markdown(result,plan,audit=audit)
+        if calculated_answer:
+            answer += "\n\n"+calculated_answer
         missing = result[result.base.isna()]
         if plan.narrative:
             # The verified table has already answered the value lookups. Read
@@ -508,7 +550,7 @@ def answer_question(question, company=None, *, files=None, excel=None,
                 jobs = tasks_for(analysis_plan)
             retrieved = retrieval_run(analysis_plan,docs,tasks=jobs,**options)
             answer += "\n\n### Analysis of the drivers\n" + research(
-                question,retrieved,model=model,context=context,overflow=overflow,progress=progress,llm=llm,resolved=result,vision_model=fallback_vision_model,audit=audit,on_audit=on_audit)
+                question,retrieved,model=model,context=context,overflow=overflow,progress=progress,resolved=resolved,vision_model=fallback_vision_model,audit=audit,on_audit=on_audit)
         elif not missing.empty and gap_retrieval:
             # Don't ask a second, unconstrained model to fill a failed numeric
             # gap in prose. That can contradict the verified table and chart.
@@ -531,14 +573,28 @@ def answer_question(question, company=None, *, files=None, excel=None,
         data.attrs["missing_metrics"] = sorted(missing)
         if not missing and data.base.notna().any():
             result = data[fields]
-            if on_data is not None:
-                on_data(result)
+            if calculated_answer:
+                publish_data()
+                return calculated_answer+"\n\n### Reported statements\n"+result.to_string(index=False)
+            publish_data(result)
             return result
         # All evidence is review-only or some metrics are absent: keep the rows,
         # and continue to focused source research rather than throwing them away.
-    retrieved = retrieval_run(plan,docs,**options)
+    resolved = publish_data()
+    if calculated_answer and not plan.narrative and not plan.statements:
+        return calculated_answer
+    research_plan = plan
+    if resolved is not None and not plan.periods and "period" in resolved:
+        # Interpret derived facts alongside commentary from their actual
+        # reporting years instead of unrelated old reports.
+        inferred_periods = sorted({p for p in resolved.period if period_sort(p)},key=period_sort)
+        if inferred_periods:
+            research_plan = replace(plan,periods=inferred_periods)
+    retrieved = retrieval_run(research_plan,docs,**options)
     answer = research(question,retrieved,model=model,context=context,overflow=overflow,progress=progress,
-                      vision_model=fallback_vision_model,llm=llm,audit=audit,on_audit=on_audit)
+                      vision_model=fallback_vision_model,resolved=resolved,audit=audit,on_audit=on_audit)
+    if calculated_answer:
+        answer = calculated_answer+"\n\n### Supporting research\n"+answer
     if not data.empty and audit:
         answer = "### Structured candidates\n" + data[["company","label","period","raw","unit","status","source","location"]].to_string(index=False) + "\n\n" + answer
     return "\n".join((plan.notes if audit else [n for n in plan.notes if n.startswith("Not in the index:") or "No unambiguous company" in n])+[answer])

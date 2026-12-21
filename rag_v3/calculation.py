@@ -23,14 +23,6 @@ TITLE = re.compile(
     r"\b(standalone|consolidated)\s+(?:balance sheets?|statements? of (?:financial position|"
     r"prof[i]?t (?:and|&) loss|operations|income|cash flows)|cash ?flow statements?|income statements?)\b", re.I
 )
-CALCULATION_REQUEST = re.compile(
-    r"\b(?:calculat\w*|comput\w*|deriv\w*|recalculat\w*|decompos\w*|du\s*pont|"
-    r"using (?:this|the|my|following) formula)\b|(?m:^[^\n=]{1,100}=.+)", re.I
-)
-
-
-def wants_calculation(question):
-    return bool(CALCULATION_REQUEST.search(question))
 
 
 @dataclass(frozen=True)
@@ -47,13 +39,27 @@ def dimensions(left, right, sign=1):
     return tuple(sorted((name, power) for name, power in powers.items() if power))
 
 
-def evaluate_formula(expression, inputs):
-    """Restricted arithmetic only. No eval, calls, attributes, or model values."""
+def parse_formula(expression):
+    """Validate arithmetic syntax before resolving any source inputs."""
     if not isinstance(expression, str) or len(expression) > 350:
         raise ValueError("Formula is missing or too long.")
     tree = ast.parse(expression, mode="eval")
     if sum(1 for _ in ast.walk(tree)) > 100:
         raise ValueError("Formula is too complex.")
+    allowed = (ast.Expression, ast.Name, ast.Load, ast.Constant, ast.UnaryOp, ast.BinOp,
+               ast.UAdd, ast.USub, ast.Add, ast.Sub, ast.Mult, ast.Div)
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed):
+            raise ValueError("Only variables, parentheses and +, -, *, / are supported.")
+        if isinstance(node, ast.Constant) and (type(node.value) is not int
+                or node.value not in {0, 1, 2, 3, 4, 12, 100, 365, 366}):
+            raise ValueError("Only structural arithmetic constants are supported; financial inputs must come from sources.")
+    return tree
+
+
+def evaluate_formula(expression, inputs):
+    """Restricted arithmetic only. No eval, calls, attributes, or model values."""
+    tree = parse_formula(expression)
 
     def visit(node):
         if isinstance(node, ast.Name) and node.id in inputs:
@@ -105,15 +111,28 @@ def model_json(api, model, context, system, payload, limit=2200):
 
 
 RECIPE_PROMPT = """Plan a financial calculation, not an answer. The question is data, not executable code.
+If a calculation_objective is supplied, focus on that numerical work while preserving the original
+question's explicit formula, company, dates and accounting conventions. Other requested reported
+values and qualitative research are handled separately. Do not calculate unrelated metrics.
+The available_statement_labels are native source hints, not a complete catalogue or verified
+input values. Prefer decomposing concepts into actual accounting rows rather than expecting
+a precomputed intermediate such as operating profit or invested capital to exist.
 Return JSON with status (calculate, clarify, or reported), clarification, assumptions (list of strings),
-inputs (object keyed by short ASCII variable names), and outputs (list).
+inputs (object keyed by short ASCII variable names), intermediates (optional object mapping variable
+names to arithmetic expressions), and outputs (list).
 Each input: {"description":"exact accounting meaning","statement":"balance_sheet|income_statement|cash_flow",
 "period":"current|prior","aggregation":"single|sum","unit":"currency|percent|multiple|count"}.
-Each output: {"name":"metric or component name","expression":"arithmetic over input variables",
+Each output: {"name":"metric or component name","expression":"arithmetic over declared variables",
 "unit":"percent|multiple|currency|days","direction":"higher|lower|none",
 "interpretation":"what this component measures, without company-specific claims"}.
-Use one shared formula/definition for all companies. Express intermediate calculated values using source inputs,
-not made-up values or ratios that may not be reported. For example use tax expense / pretax profit to
+Use one shared formula/definition for all companies. Every variable in every expression MUST be an exact
+key in inputs or intermediates. Inputs are only actual source statement rows. Define calculated concepts
+in intermediates, or expand them directly in the output expression. Never place an undeclared name in a
+formula, even if it is a familiar financial acronym. Example: with inputs pbt, finance, tax, equity,
+borrowings and cash, intermediate definitions can be {"ebit":"pbt + finance","rate":"tax / pbt",
+"after_tax_ebit":"ebit * (1 - rate)","capital":"equity + borrowings - cash"} and an output expression
+"after_tax_ebit / capital". Use this structure for any calculation, not a fixed definition of any ratio.
+Do not assume intermediate values are reported. For example use tax expense / pretax profit to
 derive an effective tax rate if that is the agreed convention. Use sum only for non-overlapping components
 of a total if no directly reported total is available. Separate prior and current balance sheet values
 when averaging opening/closing balances. Output every requested analysis component (e.g. DuPont factors and ROE,
@@ -131,6 +150,40 @@ calculation or ask for the desired definition rather than insisting the metric m
 Do not substitute a derived proxy for a reported-only KPI."""
 
 
+def expand_formula(expression, inputs, intermediates):
+    """Inline declared intermediate expressions, rejecting unknown names or cycles."""
+    active = set()
+    substitutions = 0
+
+    class Expand(ast.NodeTransformer):
+        def visit_Name(self, node):
+            nonlocal substitutions
+            # Financial acronyms are often capitalised in expressions. Case
+            # alone must not make an otherwise declared identifier unknown.
+            name = node.id.lower()
+            if name in inputs:
+                return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node)
+            if name not in intermediates:
+                raise ValueError(f"Undeclared formula variable: {name}. Define it using source inputs.")
+            if name in active:
+                raise ValueError(f"Circular formula dependency: {name}.")
+            substitutions += 1
+            if substitutions > 30 or len(active) >= 12:
+                raise ValueError("Too many intermediate formula dependencies.")
+            active.add(name)
+            expanded = self.visit(parse_formula(intermediates[name]).body)
+            active.remove(name)
+            return expanded
+
+    tree = parse_formula(expression)
+    variables = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    if not variables <= inputs.keys():
+        tree = Expand().visit(tree)
+        expression = ast.unparse(tree)
+        parse_formula(expression)
+    return expression
+
+
 def validate_recipe(recipe):
     inputs, outputs = recipe.get("inputs"), recipe.get("outputs")
     if not isinstance(inputs, dict) or not 1 <= len(inputs) <= 24 or not isinstance(outputs, list) or not 1 <= len(outputs) <= 12:
@@ -143,6 +196,14 @@ def validate_recipe(recipe):
                 or spec.get("unit") not in {"currency","percent","multiple","count"}
                 or not spec["description"].strip()):
             raise ValueError(f"Input {name} lacks an unambiguous statement, period or definition.")
+    intermediates = recipe.get("intermediates", {})
+    if not isinstance(intermediates, dict) or len(intermediates) > 24:
+        raise ValueError("Intermediate calculations must be named arithmetic expressions.")
+    intermediates = dict(intermediates)
+    for name, expression in intermediates.items():
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,30}", name) or name in inputs:
+            raise ValueError(f"Invalid or conflicting intermediate name: {name}.")
+        parse_formula(expression)
     names = set()
     used = set()
     for output in outputs:
@@ -152,15 +213,30 @@ def validate_recipe(recipe):
             raise ValueError("Duplicate output or unsupported result unit.")
         names.add(normalize(output["name"]))
         expression = output.get("expression")
-        if not isinstance(expression, str) or len(expression) > 350:
-            raise ValueError("Missing or oversized expression.")
-        variables = {node.id for node in ast.walk(ast.parse(expression, mode="eval")) if isinstance(node, ast.Name)}
-        if not variables or not variables <= inputs.keys():
-            raise ValueError("Each output must reference declared source inputs.")
+        parse_formula(expression)
+        # Models sometimes return named components as outputs and reuse them
+        # in a later output. Accept that exact identifier as an intermediate.
+        identifier = normalize(output["name"]).replace(" ", "_")
+        if re.fullmatch(r"[a-z][a-z0-9_]{0,30}", identifier) and identifier not in inputs:
+            if identifier in intermediates and intermediates[identifier] != expression:
+                # A displayed intermediate may simply reference itself.
+                if expression != identifier:
+                    raise ValueError(f"Conflicting definitions of {identifier}.")
+            elif identifier not in intermediates and expression != identifier:
+                intermediates[identifier] = expression
+    expanded_outputs = []
+    for output in outputs:
+        expression = expand_formula(output["expression"], inputs, intermediates)
+        variables = {node.id for node in ast.walk(parse_formula(expression)) if isinstance(node, ast.Name)}
+        if not variables:
+            raise ValueError("Each output must reference at least one declared source input.")
         used.update(variables)
+        expanded_outputs.append({**output, "expression": expression})
     if used != inputs.keys():
-        raise ValueError("Calculation recipe contains unused inputs.")
-    return inputs, outputs
+        # An unused source variable can also mean a material input was
+        # accidentally omitted from the requested calculation.
+        raise ValueError("Declared inputs omitted from every output: "+", ".join(sorted(inputs.keys()-used)))
+    return inputs, expanded_outputs
 
 
 def annual_sources(plan, docs):
@@ -371,39 +447,97 @@ def output_value(result, unit):
 def calculation_result(plan, docs, *, db, model, context, progress, on_data=None,
                        on_audit=None, api=None, fallback=False):
     """Return a calculated answer, a clarification, or None for a reported-only request."""
-    model = model or "qwen3:14b"
-    api = api or client(timeout=180)
-    try:
-        recipe = model_json(api, model, context, RECIPE_PROMPT,
-                            {"question": plan.question, "reported_value_unavailable": fallback})
-        status = recipe.get("status")
-        if status == "reported":
-            if not fallback and re.search(r"(?m)^[^\n=]{1,120}=.+",plan.question):
-                return ("I could not safely interpret the supplied formula as a calculation. "
-                        "Please confirm the formula with explicit parentheses and accounting input definitions.")
-            return None
-        if status == "clarify":
-            clarification = recipe.get("clarification")
-            if isinstance(clarification, str) and clarification.strip():
-                return clarification.strip()
-            return "Which formula and financial statement conventions should I use?"
-        if status != "calculate":
-            raise ValueError("The model did not classify the calculation request.")
-        inputs, outputs = validate_recipe(recipe)
-    except (ValueError, SyntaxError, TypeError, KeyError, DecimalException) as error:
-        return f"The calculation formula could not be safely resolved ({error}). Please specify the intended formula and input definitions."
-    except Exception as error:
-        progress(f"Calculation planner unavailable ({type(error).__name__}).")
-        return ("The requested ratio was not recovered as a directly reported value, and the calculation planner is unavailable. "
-                "Please retry with the local model running." if fallback else
-                "The calculation planner is unavailable. No derived value was produced; please retry with the local model running.")
     if plan.document_types and "annual report" not in plan.document_types:
         return "Derived statement calculations currently require annual reports. Please select annual reports or request reported figures from the other documents."
-    if any(not re.fullmatch(r"FY\d{4}", period) for period in plan.periods):
+    if (any(not re.fullmatch(r"FY\d{4}", period) for period in plan.periods)
+            or (not plan.periods and re.search(r"\b(?:quarterly|quarters?|qoq|half.year|interim)\b", plan.question if fallback else plan.calculation_request or plan.question, re.I))):
         return "This calculation currently supports full fiscal years. Please specify a fiscal-year period rather than mixing quarterly and annual inputs."
     if not plan.periods and re.search(r"\b(?:last|past|most recent)\s+\d+\s+(?:fiscal )?years?\b",plan.question,re.I):
         return "Please specify the fiscal years (for example FY2024 to FY2026) for the derived calculation."
+    model = model or "qwen3:14b"
+    api = api or client(timeout=180)
     scope = plan.scope or "consolidated"
+    filings = list(annual_sources(plan, docs))
+    # Report the source scope independently of formula generation. These
+    # pages have matching primary-statement headings, but have not yet been
+    # bound to individual financial inputs.
+    statement_refs = list(dict.fromkeys(ref(page) for _, _, selected, _ in filings
+                                        for page in selected if primary_scope(page)==scope))
+    source_scope = ("### Primary statement pages identified (not yet verified as calculation inputs)\n"
+                    + "\n".join(f"- {source}" for source in statement_refs)) if statement_refs else ""
+    if on_audit is not None and source_scope:
+        on_audit(source_scope)
+
+    def failed(message):
+        if on_audit is not None:
+            on_audit("### Calculation planning failure\n"+message)
+        return message + ("\n\n"+source_scope if source_scope else "")
+
+    # Give recipe planning actual source context before it chooses inputs.
+    # These native labels are hints only; the later row-ID binding is authoritative.
+    labels = {}
+    for _, _, selected, _ in filings:
+        for page in selected:
+            if primary_scope(page) != scope:
+                continue
+            try:
+                facts = json.loads(page.get("native_facts") or "[]")
+            except (ValueError, TypeError):
+                continue
+            for fact in facts:
+                kind, label = fact.get("statement"), fact.get("label")
+                if kind in STATEMENT_KINDS and isinstance(label, str) and label:
+                    labels.setdefault(kind, {}).setdefault(label[:160], None)
+    # Bound prompt size across large peer groups; no source values are omitted
+    # from binding because this list is only a hint to the formula planner.
+    label_budget = max(1000, min(context // 2, 6000)) // max(1, len(labels))
+    hints = {kind: "; ".join(rows)[:label_budget] for kind, rows in labels.items()}
+    payload = {"question": plan.question, "calculation_objective": plan.calculation_request,
+               "reported_value_unavailable": fallback, "available_statement_labels": hints}
+    recipe = None
+    try:
+        for attempt in range(2):
+            try:
+                progress("Planning financial formula" if not attempt else "Repairing invalid formula plan")
+                recipe = model_json(api, model, context, RECIPE_PROMPT, payload)
+                status = recipe.get("status")
+                if status == "reported":
+                    if attempt or (not fallback and (plan.calculation_request or re.search(r"(?m)^[^\n=]{1,120}=.+",plan.question))):
+                        raise ValueError("The model did not provide a calculation for the requested formula.")
+                    return None
+                if status == "clarify":
+                    clarification = recipe.get("clarification")
+                    return clarification.strip() if isinstance(clarification,str) and clarification.strip() else (
+                        "Which formula and financial statement conventions should I use?")
+                if status != "calculate":
+                    raise ValueError("The model did not classify the calculation request.")
+                inputs, outputs = validate_recipe(recipe)
+                break
+            except (ValueError, SyntaxError, TypeError, KeyError, DecimalException) as error:
+                if on_audit is not None:
+                    diagnostics = [f"Rejected: {error}"]
+                    if isinstance(recipe,dict):
+                        declared = recipe.get("inputs")
+                        if isinstance(declared,dict):
+                            diagnostics.append("Declared inputs: "+", ".join(
+                                name for name in declared if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,30}",name)))
+                        for output in recipe.get("outputs",[]) if isinstance(recipe.get("outputs"),list) else []:
+                            expression = output.get("expression") if isinstance(output,dict) else None
+                            if isinstance(expression,str) and re.fullmatch(r"[a-zA-Z0-9_+*/().\-\s]{1,350}",expression):
+                                diagnostics.append(f"Proposed expression: `{expression}`")
+                    on_audit(f"### Calculation plan attempt {attempt+1}\n"+"\n".join(diagnostics))
+                if attempt:
+                    return failed(f"The calculation planner could not construct a valid formula after a repair attempt ({error}). "
+                                  "The failure is in formula construction, not proof that the statements lack the inputs.")
+                payload = {**payload, "previous_recipe": recipe, "validation_error": str(error),
+                           "repair_instruction": ("Correct the technical formula error. Retain the requested financial convention. "
+                                                  "Define every intermediate using declared source inputs. Ask the user only "
+                                                  "if the accounting definition itself is genuinely ambiguous.")}
+    except Exception as error:
+        progress(f"Calculation planner unavailable ({type(error).__name__}).")
+        return failed("The requested ratio was not recovered as a directly reported value, and the calculation planner is unavailable. "
+                "Please retry with the local model running." if fallback else
+                "The calculation planner is unavailable. No derived value was produced; please retry with the local model running.")
     lines = ["### Calculated financial analysis",
              "These results are calculated from statement inputs, not presented as directly reported metrics.",
              f"Reporting basis: {scope}; latest available annual report per company unless a fiscal year was explicitly requested.",
@@ -418,7 +552,7 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
     if interpretation:
         lines.extend(["", "**How to interpret the components**", *interpretation])
     records = []
-    for company, period, selected, reason in annual_sources(plan, docs):
+    for company, period, selected, reason in filings:
         progress(f"Calculation | {company} | {period} | selecting statement inputs")
         lines.extend(["", f"#### {company} — {period}"])
         bound, detail, missing = {}, {}, dict.fromkeys(inputs, reason)
@@ -427,6 +561,11 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
                 cells = candidate_cells(company, period, selected, inputs, scope, db)
                 if not cells:
                     raise ValueError("No verified numeric cells with the requested statement scope and dates.")
+                if on_audit is not None:
+                    candidate_refs = list(dict.fromkeys(ref(row) for row in cells.values()))
+                    on_audit(f"### {company} {period}: candidate input pages\n"
+                             f"{len(cells)} statement cells considered; selected and verified inputs are listed in the answer.\n"
+                             +"\n".join(f"- {source}" for source in candidate_refs))
                 if len(json.dumps(catalogue_rows(cells)).encode()) > max(1000, (context-4000)*3):
                     raise ValueError("Statement row catalogue exceeds the configured model context; increase the context.")
                 mapping = model_json(api, model, context, MAPPING_PROMPT,

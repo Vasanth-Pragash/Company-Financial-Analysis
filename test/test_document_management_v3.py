@@ -85,6 +85,7 @@ class DocumentTests(unittest.TestCase):
 
     def test_exclusion_filters_retrieval_and_reuses_cached_embeddings_on_restore(self):
         from rag_v3 import inspect_retrieval
+        from test import model_response, planned_call
         from rag_v3.search import indexed
         target=self.write('Annual Report FY2025.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
         sibling=self.write('Annual Report FY2024.txt','Alpha Beta Limited\nAnnual Report FY2024\nRevenue 10')
@@ -101,8 +102,8 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual([p['source'] for p in active],[sibling.name])
         with self.assertRaises(LookupError):
             list(pages('ALPHABETA',files=target.name,db=self.db))
-        result=inspect_retrieval('Explain revenue for Alpha Beta Limited',company='ALPHABETA',
-                                 db=self.db,llm=False,progress=lambda *_:None)
+        result=planned_call(inspect_retrieval,'Explain revenue for Alpha Beta Limited',model_response(['ALPHABETA'],research=['Explain revenue']),company='ALPHABETA',
+                                 db=self.db,progress=lambda *_:None)
         self.assertEqual({p['source'] for selection in result['selections'] for p in selection['pages']},{sibling.name})
         for backend in ('chroma','sqlite'):
             with open_index(self.db,'test-model',backend) as index:
@@ -411,7 +412,15 @@ class DocumentWebTests(unittest.IsolatedAsyncioTestCase):
         history=await self.http.post('/api/documents/history',json={'id':doc['id']},headers=self.headers)
         self.assertEqual((await history.json())['result'][0]['action'],'exclude')
 
-    async def test_selected_file_reingest_delete_and_restore_from_gui(self):
+    @patch("rag_v3.search.client")
+    @patch("rag_v3.pipeline.client")
+    async def test_selected_file_reingest_delete_and_restore_from_gui(self,pipeline_client,search_client):
+        api = search_client.return_value
+        pipeline_client.return_value = api
+        api.list.return_value = {"models":[{"model":"nomic-embed-text","digest":"test-embed"},
+                                           {"model":"gemma4:12b","digest":"test-vision"}]}
+        api.show.return_value = {"modelinfo":{"test.context_length":8192}}
+        api.embed.side_effect = lambda **kw: {"embeddings":[[1.,0.] for _ in kw["input"]]}
         scan=await self.http.post('/api/documents/scan',json={},headers=self.headers)
         doc=(await scan.json())['documents'][0]
         selection={'id':doc['id'],'expected_path':doc['path'],'expected_digest':doc['digest']}

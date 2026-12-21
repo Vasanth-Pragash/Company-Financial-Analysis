@@ -7,6 +7,7 @@ from time import perf_counter
 import pandas as pd
 
 from rag_v3.query import answer_question
+from rag_v3.query_plan import PlanningError
 from rag_v3.comparison import comparison_markdown, comparison_audit_markdown
 from .context import resolve_question
 from .presentation import build_charts, dataframe_markdown, references, stale_sources
@@ -15,7 +16,7 @@ LOG = logging.getLogger(__name__)
 
 DEFAULT_SETTINGS = {
     "model":"qwen3:14b", "embed_model":"nomic-embed-text", "vector_backend":"chroma",
-    "context":16384, "top_k":8, "top_files":10, "llm":True,
+    "context":16384, "top_k":8, "top_files":10,
     "fallback_full_files":1, "fallback_full_scan":False,
 }
 
@@ -31,6 +32,7 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
     # Previously queued questions can contain a manual mode selection. Web
     # questions always use automatic planning, including after a server restart.
     settings.pop("mode",None)
+    settings.pop("llm",None)  # Old queued requests cannot disable model planning.
     vision_model = settings.pop("vision_model",None)
     def progress(text):
         # Keep the actual execution trace in the server console; the browser
@@ -47,7 +49,7 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         if history:
             progress("Resolving conversation context")
             standalone, clarification = resolve_question(question,history,db=db,
-                model=settings["model"],llm=settings["llm"],context=settings["context"])
+                model=settings["model"],context=settings["context"])
             if clarification:
                 store.finish(message_id,clarification,{})
                 return
@@ -60,8 +62,7 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         options = dict(settings, db=db, progress=progress, on_data=frames.append, on_audit=audit_details.append)
         if vision_model:
             options["fallback_vision_model"] = vision_model
-        if re.search(r"\b(?:excel|xlsx)\b",standalone,re.I):
-            options["excel"] = export
+        options["export_destination"] = export
         result = answer(standalone, **options)
         payload = {}
         if isinstance(result,pd.DataFrame):
@@ -107,6 +108,6 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
             export.unlink()
         # Expected query errors are useful to the analyst. Internal exceptions
         # can contain private paths or stack traces; keep them in local logs.
-        explanation = str(error) if isinstance(error,(LookupError,FileNotFoundError)) else (
+        explanation = str(error) if isinstance(error,(PlanningError,LookupError,FileNotFoundError)) else (
             "Query V3 could not finish this request. Check that Ollama and the financial index are available, then try again. Details are in the server console.")
         store.finish(message_id,explanation,{},standalone,status="error")
