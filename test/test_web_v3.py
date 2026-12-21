@@ -111,6 +111,14 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Vasanth Pragash",page)
         self.assertIn("https://github.com/Vasanth-Pragash/Company-Financial-Analysis",page)
         self.assertIn("Chat and data storage is not guaranteed",page)
+        # The native disclosure keeps the workflow guidance available without
+        # adding JavaScript or expanding the dialog by default.
+        self.assertIn('<details class="documents-guide" id="documents-guide">',page)
+        self.assertIn("Help &amp; recommended workflow",page)
+        for option in ("Scan source folders", "Preview legacy audit", "Apply legacy audit",
+                       "Retry vector cleanup", "Local model fallback"):
+            self.assertIn(f"<dt>{option}</dt>",page)
+        self.assertIn("Leave unchecked by default",page)
         chat = await (await self.client.post("/api/chats")).json()
         first = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26")
         self.assertIn("<table>",first["html"])

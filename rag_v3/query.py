@@ -18,11 +18,12 @@ from .comparison import (
     rule_for,
     wants_rank,
 )
+from .calculation import calculation_result, wants_calculation
 from .excel import export_excel
 from .layout_recovery import recover_statement_spreads
 from .lookup import lookup, metric_name
 from .metric_recovery import recover_missing_metrics
-from .metrics import defined_ratio
+from .metrics import defined_ratio, metric_rule
 from .query_plan import (
     contains,
     document_periods,
@@ -379,7 +380,8 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
                          llm=llm and mode!="data",model=model or "qwen3:14b")
     plan.metric_overrides = {**explicit_formulas,**{metric_name(name):fields for name,fields in (metric_overrides or {}).items()}}
     qualitative_criterion = any(facet_kind(part) in {"risk","drivers","business_mix"} for part in question_parts(question))
-    if re.search(r"\b(?:rank|ranked|ranking)\b",question,re.I) and not within_business_question(question) and not plan.metrics and not plan.statements and not qualitative_criterion:
+    explicit_calculation = wants_calculation(question) and not explicit_formulas and not metric_overrides
+    if not explicit_calculation and re.search(r"\b(?:rank|ranked|ranking)\b",question,re.I) and not within_business_question(question) and not plan.metrics and not plan.statements and not qualitative_criterion:
         return "Which metric or qualitative criterion should I rank the companies by, and for which reporting period?"
     for metric in plan.metrics: rule_for(plan,metric)
     final_plan = None
@@ -394,6 +396,20 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
     progress(f"Companies: {', '.join(plan.companies)} | metrics: {plan.metrics} | periods: {plan.periods or ['auto']} | {len(plan.sub_questions)} planned research questions")
     for note in plan.notes: progress(note)
     docs = collect_documents(plan,db)
+    # A formula or decomposition is a different task from a reported KPI
+    # lookup, even when the words in its denominator match indexed metrics.
+    calculation_options = dict(db=db,model=model,context=context,progress=progress,
+                               on_data=on_data,mode=mode,on_audit=on_audit)
+    if explicit_calculation and llm and final_plan is None:
+        if excel or re.search(r"\b(?:excel|xlsx)\b",question,re.I):
+            return "Derived financial calculations currently support chat and data output, not direct Excel export."
+        calculated = calculation_result(plan,docs,**calculation_options)
+        if calculated is not None:
+            return calculated
+    elif (explicit_calculation and not llm and final_plan is None
+          and (not plan.metrics or re.search(r"=|\b(?:du\s*pont|formula|decompos\w*)\b",question,re.I))):
+        return ("Natural-language formulas and decompositions require the local language model "
+                "to identify the formula and source inputs. Enable it, or use the existing explicit two-input ratio syntax.")
     if on_audit is not None and plan.narrative:
         on_audit(f"### Query planning\n{perf_counter()-start:.1f}s to resolve the research scope and load indexed source metadata. "
                  f"{len(plan.metrics)} requested numerical metrics; {len(plan.research_facets)} open research facets.")
@@ -451,6 +467,16 @@ def answer_question(question, company=None, *, files=None, mode="auto", excel=No
                 data = pd.concat([data,recovered],ignore_index=True)
                 result = compare(plan,data,fiscal,requested_periods=result.attrs["periods"])
                 progress(f"Reconciled source evidence: {len(missing)-int(result.base.isna().sum())} additional metric cells.")
+        # If ordinary lookup and original-source recovery found no ratio, ask
+        # whether it can be derived, rather than declaring the evidence absent.
+        # Do not replace actual reported values or a reported-only request.
+        if (llm and mode=="auto" and final_plan is None and not explicit_calculation and not plan.narrative
+                and result.base.isna().all() and len(plan.metrics)==1
+                and metric_rule(plan.metrics[0]).unit_kind in {"percent","ratio","multiple"}
+                and not re.search(r"\b(?:reported|as.disclosed|published)\b",question,re.I)):
+            calculated = calculation_result(plan,docs,**calculation_options,fallback=True)
+            if calculated is not None:
+                return calculated
         if final_plan is not None:
             derived = calculated_rows(final_plan,result,formulas)
             data = pd.concat([data,derived],ignore_index=True)

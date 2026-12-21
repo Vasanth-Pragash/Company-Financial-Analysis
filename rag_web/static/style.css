@@ -215,6 +215,15 @@ dialog::backdrop {background:#132d33a0;backdrop-filter:blur(2px)}
 }
 @media (prefers-reduced-motion: reduce) {* {animation-duration:.01ms!important;transition-duration:.01ms!important}}
 /* Document review workspace */
+.documents-guide{margin:10px 0 0;border:1px solid #dce7e2;border-radius:8px;background:#f6faf8;font-size:12px;color:#425952}
+.documents-guide summary{cursor:pointer;padding:9px 12px;font-weight:600;color:#285f50}
+.documents-guide summary:focus-visible{outline:2px solid #52aa98;outline-offset:2px;border-radius:6px}
+.documents-guide-body{padding:0 12px 12px;line-height:1.5}
+.documents-workflow{margin:0 0 10px;padding:9px 10px;background:#e9f3ee;border-radius:6px;color:#285748}
+.documents-guide-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 18px;margin:0}
+.documents-guide-options dt{font-weight:600;color:#233931;margin-bottom:3px}
+.documents-guide-options dd{margin:0;color:#516662}
+@media(max-width:760px){.documents-guide-options{grid-template-columns:1fr}}
 .document-open{width:100%;text-align:left;padding:10px 12px;margin-bottom:12px;border:1px solid #c7d8d3;border-radius:8px;background:#eef6f3;color:#185849;font:inherit;font-weight:600;cursor:pointer}
 .documents-dialog{width:min(1180px,96vw);max-width:96vw;max-height:92vh;padding:22px;border:1px solid #d7e0dd;border-radius:14px;color:#233931;background:#fff;overflow:auto}
 .documents-header{display:flex;justify-content:space-between;gap:16px;align-items:start;margin-bottom:14px}.documents-header h2{font-size:23px;margin:0 0 5px}.documents-header p{margin:0;color:#5c7370;font-size:13px}

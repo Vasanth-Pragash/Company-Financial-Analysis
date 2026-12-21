@@ -59,6 +59,15 @@ def simple_followup(question, history, registry, db=None):
                      and m.get("standalone")), "")
     if not previous:
         return None
+    # A supplied formula is not a new corpus-wide lookup. Preserve the actual
+    # user expression verbatim, including parentheses and signs, along with
+    # the earlier company/period scope. Later clarification overrides it.
+    if (re.search(r"(?m)^[^\n=]{1,120}=.+", question)
+            and not explicit_companies(question, registry)
+            and explicit_companies(previous, registry)):
+        if re.search(r"\b(?:latest|newest|most recent)\b",question,re.I):
+            return f"Calculate for {', '.join(sorted(explicit_companies(previous, registry)))}. {question}"
+        return f"Previous request: {previous}\nLatest calculation instruction (takes precedence): {question}"
     if re.fullmatch(r"\s*(?:please\s+)?(?:chart|plot|graph|visualize)\s+(?:that|it|those|the results)\s*[.?!]?",question,re.I):
         if not re.search(r"\b(?:excel|xlsx)\b",previous,re.I):
             return "Chart the reported results for: " + previous
@@ -116,7 +125,11 @@ def resolve_question(question, history, *, db, model, llm=True, api=None, contex
                     "Resolve the latest financial research question into a standalone retrieval question. "
                     "Use the conversation only to resolve references and requested scope (companies, metrics, "
                     "periods, document type, standalone/consolidated). Do not copy previous financial values "
-                    "into the new question as facts. The latest user request overrides old scope; do not add "
+                    "into the new question as facts. Preserve user-provided formulas verbatim, including signs, "
+                    "operators, parentheses and definitions. Carry forward the requested calculation, company "
+                    "and report scope when the user supplies a formula or answers a calculation clarification; "
+                    "the latest clarification takes precedence over conflicting earlier instructions. "
+                    "The latest user request overrides old scope; do not add "
                     "old companies or metrics to an independent new request. For 'chart that' or 'show it in "
                     "Excel', retain the intended previous research scope and the chart/export instruction. "
                     "Return JSON with question (standalone natural-language research question) and clarification "

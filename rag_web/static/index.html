@@ -68,13 +68,26 @@
   <dialog id="documents-dialog" class="documents-dialog">
     <div class="documents-header"><div><h2>Document management</h2><p>Review source identity, correct metadata and control what the financial index can use.</p></div><button id="documents-close" class="secondary" type="button">Close</button></div>
     <div class="documents-toolbar">
-      <button id="documents-scan" class="primary" type="button">Scan source folders</button>
-      <button id="documents-audit" class="secondary" type="button">Preview legacy audit</button>
-      <button id="documents-apply" class="secondary" type="button">Apply legacy audit</button>
-      <button id="documents-cleanup" class="secondary" type="button">Retry vector cleanup</button>
-      <label><input type="checkbox" id="documents-model"> Local model fallback</label>
+      <button id="documents-scan" class="primary" type="button" title="Validate new, modified or unresolved files; run ingestion afterward if needed.">Scan source folders</button>
+      <button id="documents-audit" class="secondary" type="button" title="Preview validation findings for existing indexed documents without applying changes.">Preview legacy audit</button>
+      <button id="documents-apply" class="secondary" type="button" title="Save audit findings; unresolved or conflicting documents may be hidden from new queries.">Apply legacy audit</button>
+      <button id="documents-cleanup" class="secondary" type="button" title="Retry pending deletion of obsolete embeddings from ChromaDB.">Retry vector cleanup</button>
+      <label title="Optional local model suggestions during scans; leave off unless validation remains uncertain."><input type="checkbox" id="documents-model"> Local model fallback</label>
     </div>
-    <p class="documents-hint">Scans validate without indexing. Approved new or restored files are indexed on your next ingestion run. Original files are never moved or deleted. Stop notebook ingestion before changing source records.</p>
+    <details class="documents-guide" id="documents-guide">
+      <summary>Help &amp; recommended workflow</summary>
+      <div class="documents-guide-body">
+        <p class="documents-workflow"><strong>Adding documents?</strong> Scan source folders, resolve flagged documents, then run ingestion for files that still need extraction or embeddings.</p>
+        <dl class="documents-guide-options">
+          <div><dt>Scan source folders</dt><dd>Use after adding, replacing or reorganizing reports. Checks issuer, reporting period, document type and duplicates, and saves review decisions. Does not create embeddings or extract the full document.</dd></div>
+          <div><dt>Preview legacy audit</dt><dd>Use occasionally, especially after validation improvements. Reviews the existing index and shows potential problems without applying changes. Review the findings before applying.</dd></div>
+          <div><dt>Apply legacy audit</dt><dd>Use after inspecting the preview. Saves audit decisions and can hide incorrectly attributed or unresolved sources, or restore eligibility for corrected ones. Original files are retained.</dd></div>
+          <div><dt>Retry vector cleanup</dt><dd>Use only when a deletion reports pending vector cleanup. Retries removing obsolete embeddings from ChromaDB; it does not erase original files or rebuild the index.</dd></div>
+          <div><dt>Local model fallback</dt><dd>Leave unchecked by default. Enable for a scan if ordinary validation and offline OCR leave legitimate reports uncertain. Uses a local Ollama model to suggest identity and period; suggestions need manual confirmation and may take longer.</dd></div>
+        </dl>
+      </div>
+    </details>
+    <p class="documents-hint">Scans validate without indexing. Approved files with existing valid checkpoints may become available immediately; new or pending files need ingestion. Original files are never moved or deleted. Stop notebook ingestion before changing source records.</p>
     <p id="documents-status" role="status" aria-live="polite"></p>
     <div class="documents-filters"><input id="documents-search" type="search" placeholder="Search company, name, path or issuer" aria-label="Filter documents"><select id="documents-filter" aria-label="Filter by status"><option value="all">All statuses</option><option value="review">Needs review</option><option value="active">Verified / approved</option><option value="legacy">Legacy</option><option value="excluded">Excluded</option><option value="deleted">Deleted</option></select></div>
     <div class="documents-layout">

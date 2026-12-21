@@ -152,7 +152,16 @@ Neither a company argument nor a filename is mandatory in `answer_question()`. T
 - Each metric and period is ranked independently with `Decimal`; higher NIM, ROE and ROA generally rank better, while lower gross/net NPA and relevant cost measures rank better. Ties receive competition ranks, not arbitrarily different positions. Unconfirmed scope or incomplete groups may lead to provisional rankings; incompatible, missing or conflicting values do not receive valid ranks. No arbitrary combined rank is inferred.
 - Special deterministic recovery can revisit unchanged original source pages for unambiguous dated NPA ratios and multi-page financial statements. Source hashes are checked; this does not modify stored extraction or invalidate existing vector revisions. It is not routine query-time model ingestion.
 
-Pure structured requests can run without Ollama, provided the evidence has been ingested. `mode="data"` bypasses model planning, query embedding and generation.
+Pure structured requests can run without Ollama, provided the evidence has been ingested. Ordinary `mode="data", llm=False` requests bypass model planning, query embedding and generation.
+
+### Derived financial analysis
+
+An explicit calculation or decomposition (for example ROIC or DuPont) uses a separate query-time path. When a single requested ratio cannot be recovered as a reported figure, the query can also offer this path or request clarification. There is no derived-formula registry to maintain: the local model proposes a request-specific symbolic recipe, including input accounting meanings, statements, current/prior periods and units. If a definition is ambiguous, the model is instructed to ask the user rather than silently choose a convention.
+
+- Select the requested or latest annual report for each company, and the requested accounting scope (consolidated by default). Use primary statement rows, including comparative columns, and recover native statement spreads where applicable.
+- Give the model a catalogue of row IDs, labels, periods, statement names and availability, not financial values to reproduce. Python resolves IDs to native cells, rejects missing/conflicting values, unknown IDs, incompatible scope/period/unit and duplicated inputs. Component sums may not omit identically labelled repeated rows.
+- Evaluate bounded arithmetic expressions with `Decimal` and an allowlisted expression tree; never run generated code. Show the formula, accounting conventions, printed input amounts and original source citations. Results are labelled calculated rather than reported, and are not saved as indexed facts.
+- Model-assisted accounting row selection and formulas still require analyst review; a structurally valid selection is not a guarantee of semantic correctness. The current path supports full fiscal years and annual primary statements, not arbitrary quarterly or market-data formulas, forecasts, or direct derived workbook exports. Calculated data frames may be returned with `mode="data", llm=True`; existing explicit two-input ratios remain available without a model.
 
 ### 3. Retrieve evidence independently for each task
 
@@ -200,6 +209,7 @@ All Python modules listed below are shipped as part of V3, including optional pa
 | `rag_v3/search.py`, `vector_index.py` | Local client, chunk/embedding construction, Chroma persistence and SQLite exact search |
 | `rag_v3/query.py`, `query_plan.py`, `retrieval.py`, `reader.py` | Natural-language orchestration, planning, multi-shot retrieval and cited reading |
 | `rag_v3/lookup.py`, `comparison.py`, `layout_recovery.py` | Structured financial lookup, peer ranks, source-backed ratios and statement/layout recovery |
+| `rag_v3/calculation.py` | Request-local formula planning, source-cell binding, restricted decimal arithmetic and derived-analysis output |
 | `rag_v3/excel.py` | Financial export, consistency checks and valuation workbook evidence bridge |
 | `rag_v3/research_evidence.py`, `metric_recovery.py` | Cited research passages, targeted metric and visual recovery |
 | `rag_v3/document_validation.py`, `document_manager.py` | Registry-free document identity validation, review and lifecycle management |
