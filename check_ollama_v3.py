@@ -24,7 +24,7 @@ def test_units(folder, db):
     sample.write_text("INR million,,\n" + ",,\n" * 6 +
                       "Metric,FY25,FY24\nRevenue,12.5,10\n", encoding="utf8")
     run_ingest("DEMO", folder=folder, files=sample.name, db=db,
-               vision="off", embed_model=None, unit_model=TEXT, semantic=False)
+               vision="off", embed_model=None, unit_model=TEXT, semantic=False, validate_identity=False)
     row = lookup("DEMO", metrics="Revenue", periods="FY25", db=db).iloc[0]
     if row.raw != "12.5" or row.unit != "INR million" or row.status != "model review" or row.base is not None:
         raise ValueError("The model did not link the printed million caption.")
@@ -47,7 +47,7 @@ def test_vision(folder, db):
         result.insert_image(result.rect, stream=image)
         one.save(folder / "balance.pdf")
     run_ingest("DEMO", folder=folder, files="balance.pdf", db=db, vision="all",
-               unit_model=None, embed_model=None, strict=True, semantic=True)
+               unit_model=None, embed_model=None, strict=True, semantic=True, validate_identity=False)
     page = next(pages("DEMO", files="balance.pdf", db=db))
     audit = json.loads(page["selective_details"] or "{}")
     model = next((r["selected_model"] for r in audit.get("regions", [])
@@ -62,7 +62,7 @@ def test_query(folder, db):
     sample = folder / "test.txt"
     sample.write_text("The sample company reported revenue of INR 78 million.", encoding="utf8")
     run_ingest("DEMO", folder=folder, files=sample.name, db=db, vision="off",
-               unit_model=None, embed_model=EMBED, semantic=False)
+               unit_model=None, embed_model=EMBED, semantic=False, validate_identity=False)
     result = ask("What was the revenue in millions? Use digits.", "DEMO",
                  mode="hybrid", files=sample.name, model=TEXT, db=db)
     if not re.search(r"\b78\b", result):
@@ -83,7 +83,7 @@ def test_semantic(folder, db):
             page.insert_text((50, 100), "Q1 FY23 net profit was Rs.225 crores.", fontsize=12)
         one.save(sample)
     summary = run_ingest("DEMO", folder=folder, files=sample.name, db=db,
-                         vision="off", embed_model=None, workers=1, strict=True)
+                         vision="off", embed_model=None, workers=1, strict=True, validate_identity=False)
     assert summary["semantic_pages"] == 1
     facts = lookup("DEMO", files=sample.name, metrics="Net profit", db=db)
     if not any(re.fullmatch(r"225(?:\.0+)?", str(v).strip()) for v in facts.raw) or facts.base.notna().any():

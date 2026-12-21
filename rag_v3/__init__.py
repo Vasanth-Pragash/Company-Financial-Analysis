@@ -1,5 +1,13 @@
 # Copyright (c) 2026 Vasanth Pragash
 """Notebook entry points. See query_v3.ipynb for examples."""
+import importlib as _importlib
+import sys as _sys
+
+from . import documents as sources
+
+# Keep exhaustive-mode checkpoint keys stable (enrich.py hashes its own source).
+_sys.modules[__name__ + ".sources"] = sources
+
 from .excel import export_excel
 from .lookup import lookup, requested
 from .pipeline import run_ingest, run_ingest_batch
@@ -23,4 +31,28 @@ def ask(question, company=None, **options):
         return _read_selected(question,company,**options)
     return answer_question(question, company=company, **options)
 
-from .template import inspect_dcf_template, read_template_range, export_evidence_to_workbook, ask_about_model_assumption
+from .excel import inspect_dcf_template, read_template_range, export_evidence_to_workbook, ask_about_model_assumption
+
+from .document_manager import (list_documents, validate_documents, audit_documents, approve_document,
+    reclassify_document, exclude_document, restore_document, delete_document, document_history, cleanup_document_vectors)
+
+
+# Former module names remain valid for existing notebooks and integrations.
+# They resolve to the same implementation, not duplicated forwarding files.
+_MODULE_ALIASES = {
+    'cached_layout': 'layout_recovery',
+    'calculated_metrics': 'comparison',
+    'checks': 'excel',
+    'driver_evidence': 'research_evidence',
+    'narrative': 'documents',
+    'query_visual_recovery': 'metric_recovery',
+    'research_intent': 'query_plan',
+    'statement_query': 'layout_recovery',
+    'table_validation': 'static_recovery',
+    'template': 'excel',
+    'unit_review': 'vision',
+}
+for _old_name, _owner in _MODULE_ALIASES.items():
+    _module = _importlib.import_module("." + _owner, __name__)
+    _sys.modules[__name__ + "." + _old_name] = _module
+    globals()[_old_name] = _module

@@ -1,0 +1,218 @@
+# Copyright (c) 2026 Vasanth Pragash
+"""Registry-free validation and lifecycle tests on isolated local indexes."""
+import json
+import shutil
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+from aiohttp.test_utils import TestClient, TestServer
+
+from rag_v3 import (ingest, pages, run_ingest, list_documents, validate_documents,
+                    audit_documents, approve_document, reclassify_document,
+                    exclude_document, restore_document, delete_document, document_history)
+from rag_v3.document_validation import classify, assess_document
+from rag_v3.query_plan import catalog, document_periods, file_type
+from rag_v3.store import connect
+from rag_v3.search import chunk_groups, flat
+from rag_v3.vector_index import open_index
+from rag_web.app import make_app
+from rag_web.presentation import stale_sources
+
+
+class DocumentTests(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name)
+        self.folder=self.root/'ALPHABETA_documents'
+        self.folder.mkdir()
+        self.db=self.root/'index.sqlite'
+
+    def write(self,name,body):
+        path=self.folder/name
+        path.write_text(body,encoding='utf-8')
+        return path
+
+    def scan(self):
+        return validate_documents(db=self.db,root=self.root,ocr=False)
+
+    def ingest(self):
+        return ingest('ALPHABETA',folder=self.folder,db=self.db,validation_ocr=False)
+
+    def test_filename_period_and_type_are_not_authority(self):
+        self.write('Other Name Annual Report Q1 FY25.txt','Alpha Beta Limited\nQ2 FY2025 Earnings Call Transcript\nNIM was 4.8%')
+        self.ingest()
+        row=list_documents(db=self.db)[0]
+        self.assertEqual(row['status'],'correctable')
+        page=next(pages('ALPHABETA',db=self.db))
+        self.assertEqual(file_type(page),'transcript')
+        self.assertEqual(document_periods(page),['Q2 FY2025'])
+        self.assertNotIn('Other Name',catalog(self.db)['ALPHABETA']['aliases'])
+        self.assertTrue(all(f['period']=='Q2 FY2025' for f in json.loads(page['native_facts'])))
+
+    def test_conflict_and_unknown_are_held_until_manual_review(self):
+        wrong=self.write('Alpha Beta Annual Report FY2025.txt','Gamma Delta Limited\nAnnual Report FY2025\nRevenue 20')
+        unknown=self.write('mystery.txt','Revenue data with no issuer')
+        self.assertEqual(self.ingest(),[])
+        records={d['source']:d for d in list_documents(db=self.db)}
+        self.assertEqual(records[wrong.name]['status'],'conflict')
+        self.assertEqual(records[unknown.name]['status'],'uncertain')
+        with self.assertRaises(LookupError):list(pages('ALPHABETA',db=self.db))
+        approve_document(records[wrong.name]['id'],company='GAMMADELTA',db=self.db)
+        routes=[]
+        ingest('ALPHABETA',folder=self.folder,db=self.db,validation_ocr=False,routes=routes)
+        self.assertEqual(routes[0][0],'GAMMADELTA')
+        self.assertEqual(Path(next(pages('GAMMADELTA',db=self.db))['path']).resolve(),wrong.resolve())
+        self.assertTrue(wrong.exists())
+
+    def test_duplicate_scan_and_explicit_exclusion_survive_refresh(self):
+        a=self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        shutil.copyfile(a,self.folder/'B.txt')
+        rows=self.scan()
+        self.assertEqual({d['status'] for d in rows},{'verified','duplicate'})
+        self.ingest()
+        good=next(d for d in list_documents(db=self.db) if d['indexed'])
+        exclude_document(good['id'],db=self.db)
+        self.ingest()
+        with self.assertRaises(LookupError):list(pages('ALPHABETA',db=self.db))
+        restore_document(good['id'],db=self.db)
+        self.assertEqual(next(pages('ALPHABETA',db=self.db))['source'],a.name)
+        self.assertIn('exclude',[x['action'] for x in document_history(good['id'],db=self.db)])
+
+    def test_resaved_text_duplicate_needs_review(self):
+        content='Alpha Beta Limited\nAnnual Report FY2025\n'+('Operations discussed in the annual report. '*50)
+        self.write('A.txt',content)
+        self.write('B.txt',content.replace('Operations','OPERATIONS').replace('discussed','  discussed'))
+        self.ingest()
+        rows=list_documents(db=self.db)
+        self.assertEqual({r['status'] for r in rows},{'verified','possible_duplicate'})
+        self.assertEqual(len(list(pages('ALPHABETA',db=self.db))),1)
+        held=next(r for r in rows if r['status']=='possible_duplicate')
+        approve_document(held['id'],db=self.db)
+        self.assertEqual(len(list(pages('ALPHABETA',db=self.db))),2)
+        self.ingest()
+        self.assertEqual(len(list(pages('ALPHABETA',db=self.db))),2)
+
+    def test_reclassification_reuses_native_pages_and_flags_old_answers(self):
+        p=self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        self.ingest()
+        old=next(pages('ALPHABETA',db=self.db))
+        doc=list_documents(db=self.db)[0]
+        message={'created':'2000-01-01T00:00:00+00:00','payload':{'sources':[{'company':'ALPHABETA','file':p.name,'digest':old['digest']}]}}
+        reclassify_document(doc['id'],'NEWCOMPANY',db=self.db)
+        current=next(pages('NEWCOMPANY',db=self.db))
+        self.assertEqual(old['page_id'],current['page_id'])
+        self.assertEqual(old['body'],current['body'])
+        self.assertTrue(stale_sources(message,self.db))
+        self.ingest()  # Scanning the old folder cannot undo the reclassification.
+        self.assertEqual(next(pages('NEWCOMPANY',db=self.db))['page_id'],old['page_id'])
+
+    def test_delete_cascades_and_purges_chroma_for_all_model_collections(self):
+        original=self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        self.ingest()
+        docs=list(pages('ALPHABETA',db=self.db)); records=flat(chunk_groups(docs))
+        for model in ['first-model','second-model']:
+            with open_index(self.db,model,create=True) as index:
+                index.put(records,np.tile([[1.,0.]],(len(records),1)))
+                self.assertEqual(index.collection.count(),len(records))
+        row=list_documents(db=self.db)[0]
+        result=delete_document(row['id'],db=self.db)
+        self.assertEqual(result['pending'],0,result)
+        with closing(connect(self.db)) as con:
+            for table in ('files','pages','artifacts','vectors'):
+                self.assertEqual(con.execute(f'SELECT count(*) FROM {table}').fetchone()[0],0)
+        for model in ['first-model','second-model']:
+            with open_index(self.db,model) as index:self.assertEqual(index.collection.count(),0)
+        self.assertTrue(original.exists())
+        self.assertEqual(self.ingest(),[])
+        self.assertEqual(list_documents(db=self.db)[0]['status'],'deleted')
+
+    def test_legacy_audit_dry_run_and_apply(self):
+        self.write('A.txt','Gamma Delta Limited\nAnnual Report FY2025\nRevenue 20')
+        ingest('ALPHABETA',folder=self.folder,db=self.db,validate_identity=False)
+        self.assertEqual(audit_documents(db=self.db)[0]['status'],'conflict')
+        self.assertTrue(list(pages('ALPHABETA',db=self.db)))
+        audit_documents(db=self.db,apply=True)
+        with self.assertRaises(LookupError):list(pages('ALPHABETA',db=self.db))
+
+    def test_changed_edition_cannot_inherit_approval(self):
+        file=self.write('A.txt','No issuer; raw notes')
+        self.scan()
+        row=list_documents(db=self.db)[0]
+        approve_document(row['id'],db=self.db)
+        file.write_text('Gamma Delta Limited\nAnnual Report FY2025',encoding='utf-8')
+        self.assertEqual(self.ingest(),[])
+        self.assertEqual(list_documents(db=self.db)[0]['status'],'conflict')
+
+    def test_empty_folder_prunes_without_rebuilding(self):
+        path=self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        self.ingest(); path.unlink(); self.assertEqual(self.ingest(),[])
+        with self.assertRaises(LookupError):list(pages('ALPHABETA',db=self.db))
+
+    def test_period_range_and_end_date(self):
+        result=classify(['City Union Bank Limited\n3QFY24/25 Earnings Conference Call'], 'CUB','CUB Earnings Call Q3 FY25.pdf')
+        self.assertEqual(result['reporting_period'],'Q3 FY2025')
+        self.assertEqual(result['reporting_period_end'],'2024-12-31')
+        self.assertEqual(result['status'],'verified')
+
+    def test_incoming_folder_route_without_registry(self):
+        inbox=self.root/'Incoming_documents';inbox.mkdir()
+        (inbox/'unknown_filename.txt').write_text('Alpha Beta Limited\nAnnual Report FY2025',encoding='utf-8')
+        (inbox/'new_company.txt').write_text('Unique Holdings Limited\nNSE: UNIQUE\nAnnual Report FY2025',encoding='utf-8')
+        (inbox/'uncertain.txt').write_text('No identifying name',encoding='utf-8')
+        routes=[]
+        ingest('Incoming',folder=inbox,db=self.db,validation_ocr=False,routes=routes)
+        self.assertEqual({r[0] for r in routes},{'ALPHABETA','UNIQUE'})
+        self.assertEqual({r['status'] for r in list_documents(db=self.db)},{'verified','uncertain'})
+        self.assertEqual(len(list(pages(['ALPHABETA','UNIQUE'],db=self.db))),2)
+
+    def test_previous_selective_checkpoint_reused_after_document_migration(self):
+        from rag_v3.selective import config_key, document_routing_compatible, _PRE_DOCUMENT_ROUTING_REVISIONS
+        from rag_v3.regions import tesseract_data
+        self.assertTrue(document_routing_compatible())
+        self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        args=dict(folder=self.folder,db=self.db,semantic=False,vision='off',embed_model=None,validation_ocr=False)
+        run_ingest('ALPHABETA',**args)
+        previous=config_key([], 'off',8192,2048,4096,1600,{},tesseract_data(),document_routing_revision=_PRE_DOCUMENT_ROUTING_REVISIONS[0])
+        with closing(connect(self.db)) as con,con:
+            con.execute('UPDATE selective_pages SET config=?',(previous,))
+        result=run_ingest('ALPHABETA',**args)
+        self.assertEqual(result['semantic_cached'],1)
+        self.assertEqual(result['model_calls'],0)
+
+    def test_pipeline_with_only_quarantined_sources(self):
+        self.write('A.txt','Gamma Delta Limited\nAnnual Report FY2025')
+        result=run_ingest('ALPHABETA',folder=self.folder,db=self.db,semantic=False,vision='off',embed_model=None,validation_ocr=False)
+        self.assertEqual(result['files'],0)
+
+
+class DocumentWebTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        folder=self.root/'ALPHABETA_documents';folder.mkdir()
+        (folder/'Report.txt').write_text('Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20',encoding='utf-8')
+        self.db=self.root/'test.sqlite'
+        app=make_app(db=self.db,data_dir=self.root/'web',source_root=self.root,worker=False)
+        self.http=TestClient(TestServer(app));await self.http.start_server();self.addAsyncCleanup(self.http.close)
+        self.headers={'X-Query-Client':'local'}
+
+    async def test_document_endpoints_and_local_mutation_security(self):
+        scan=await self.http.post('/api/documents/scan',json={},headers=self.headers)
+        self.assertEqual(scan.status,200)
+        doc=(await scan.json())['documents'][0]
+        self.assertEqual(doc['status'],'verified')
+        forbidden=await self.http.post('/api/documents/delete',json={'id':doc['id']})
+        self.assertEqual(forbidden.status,403)
+        await self.http.post('/api/documents/exclude',json={'id':doc['id']},headers=self.headers)
+        response=await self.http.get('/api/documents')
+        self.assertEqual((await response.json())['documents'][0]['status'],'excluded')
+        history=await self.http.post('/api/documents/history',json={'id':doc['id']},headers=self.headers)
+        self.assertEqual((await history.json())['result'][0]['action'],'exclude')
+
+
+if __name__=='__main__':
+    unittest.main()

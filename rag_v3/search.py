@@ -29,7 +29,16 @@ def tokens(text):
 def search_text(page):
     """Keep heading, period, amount and scale together in the retrieval text."""
     rows = evidence_rows(page)
-    return "\n".join([page["source"], page["heading"], "Original source text:", page["body"],
+    # Keep unchanged legacy vector inputs byte-identical; regenerate only when
+    # verified metadata actually disagrees with the filename or is unconfirmed.
+    identity = []
+    if "verified_document_type" in page:
+        from .document_validation import title_kind,title_period
+        kind=title_kind(page["source"]) or "document"
+        expected=title_period(page["source"],kind,page["fiscal_end"])
+        if kind!=page['verified_document_type'] or expected!=page.get('reporting_period'):
+            identity=[f"Content-derived document type: {page['verified_document_type']}; period: {page.get('reporting_period') or 'unconfirmed'}. Filename is not authoritative."]
+    return "\n".join([page["source"], *identity, page["heading"], "Original source text:", page["body"],
                       "Extracted candidates (verify source):", *rows,
                       "Additional table/visual readings (review only):", page["semantic_summary"] or "", page["markdown"]]).strip()
 

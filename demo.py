@@ -19,7 +19,7 @@ def main():
             encoding="utf-8",
         )
 
-    run_ingest("DEMO", files=sample.name, semantic=False, vision="off", embed_model=None)
+    run_ingest("DEMO", files=sample.name, semantic=False, vision="off", embed_model=None, validate_identity=False)
     rows = lookup("DEMO", files=sample.name, metrics=["Revenue", "Net profit"])
     print(rows[["label", "period", "raw", "unit", "base", "status"]].to_string(index=False))
 

@@ -81,7 +81,7 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
             folder.mkdir()
             (folder/f"{company} Investor Presentation Q2 FY26.csv").write_text(
                 f"Metric,Q1 FY26,Q2 FY26\nNIM (%),{values}",encoding="utf-8")
-            ingest(company,folder=folder,db=self.db)
+            ingest(company,folder=folder,db=self.db, validate_identity=False)
         self.app = make_app(db=self.db,data_dir=self.folder/"chat",defaults={"llm":False})
         self.client = TestClient(TestServer(self.app),headers={"X-Query-Client":"local"})
         await self.client.start_server()
@@ -274,7 +274,7 @@ class SourcePreviewTests(unittest.TestCase):
                 page.insert_text((72,72),"Annual report - sample values, not real financial data")
                 pdf.save(source)
             db=root/"financial.sqlite"
-            ingest("ALPHA",folder=root,db=db)
+            ingest("ALPHA",folder=root,db=db, validate_identity=False)
             from rag_v3.store import pages
             from rag_v3.reader import reference
             page=next(pages("ALPHA",db=db))
@@ -294,8 +294,8 @@ class SourcePreviewTests(unittest.TestCase):
             other = root/"other"
             other.mkdir()
             (other/"Dummy.txt").write_text("An unrelated report")
-            ingest("OTHER",folder=other,db=second_db)
-            ingest("ALPHA",folder=root,db=second_db,files=[source.name])
+            ingest("OTHER",folder=other,db=second_db, validate_identity=False)
+            ingest("ALPHA",folder=root,db=second_db,files=[source.name], validate_identity=False)
             restored = restore_backup(dest,root,second_db,backup)
             citation = dest.messages(restored["chat_ids"][0])[-1]["payload"]["sources"][0]
             self.assertNotEqual(citation["page_id"],matches[0]["page_id"])

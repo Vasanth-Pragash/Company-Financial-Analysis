@@ -27,7 +27,7 @@ class MetricRegression(unittest.TestCase):
                 "Metric,Q2 FY26\nRevenue (INR million),100\n"
                 f"Operating profit (INR million),{profit}\nScrap rate (%),{scrap}\n"
                 f"Current ratio (x),{multiple}\nInventory days,{days}\n")
-            ingest(company,folder=folder,db=self.db)
+            ingest(company,folder=folder,db=self.db, validate_identity=False)
 
     def query(self, question, **kwargs):
         return answer_question(question,db=self.db,llm=False,show_retrieval=False,mode="data",**kwargs)

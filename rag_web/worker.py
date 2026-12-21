@@ -2,13 +2,14 @@
 import logging
 import re
 from pathlib import Path
+from time import perf_counter
 
 import pandas as pd
 
 from rag_v3.query import answer_question
 from rag_v3.comparison import comparison_markdown, comparison_audit_markdown
 from .context import resolve_question
-from .presentation import build_charts, dataframe_markdown, references
+from .presentation import build_charts, dataframe_markdown, references, stale_sources
 
 LOG = logging.getLogger(__name__)
 
@@ -31,8 +32,11 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
     progress = lambda text: store.progress(message_id, text)
     standalone = question
     export = None
+    started=perf_counter()
     try:
         history = store.relevant_history(job["chat_id"], user["seq"], question)
+        # Do not feed superseded evidence into a follow-up context prompt.
+        history = [m for m in history if not stale_sources(m,db)]
         if history:
             progress("Resolving conversation context")
             standalone, clarification = resolve_question(question,history,db=db,
@@ -42,6 +46,7 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
                 return
         frames = []
         audit_details = []
+        context_seconds=perf_counter()-started
         # Explicit workbook requests receive a unique private path. Never let
         # user/model text control a download path or overwrite an existing file.
         export = Path(data_dir) / "exports" / (message_id + ".xlsx")
@@ -69,6 +74,8 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         if frames and {"candidates","source_quote","base"}<=set(frames[-1]):
             details = comparison_audit_markdown(frames[-1])
             if details: audit_details.insert(0,details)
+        if audit_details:
+            audit_details.insert(0,f"### Execution time\nTotal query processing: {perf_counter()-started:.1f}s, including conversation context {context_seconds:.1f}s.")
         audit = "\n\n".join(audit_details)
         if audit: payload["audit"] = audit
         # Presentation enhancements must not discard a completed research answer.

@@ -235,7 +235,7 @@ def rebind_sources(manifest, db):
             with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)) as con:
                 identities = {tuple(source[key] for key in ("company", "file", "location", "digest")) for source in sources}
                 for identity in identities:
-                    match = con.execute("""SELECT p.id,f.path FROM pages p JOIN files f ON p.file_id=f.id
+                    match = con.execute("""SELECT p.id,f.path FROM pages p JOIN active_files f ON p.file_id=f.id
                         WHERE f.company=? AND f.source=? AND p.location=? AND f.digest=?""",identity).fetchone()
                     if match:
                         index[identity] = match

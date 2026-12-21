@@ -115,6 +115,10 @@ def model_read(api, page, pieces, image, models, context, retries):
                 f"Previous page ending (context only): {page.get('previous', '')}\n"
                 f"{context_only}TARGET text and layout:\n{piece}\n"
                 f"Next page beginning (context only): {page.get('next', '')}")
+        if page.get('verified_document_type'):
+            user += (f"\nContent-derived document type: {page['verified_document_type']}; "
+                     f"reporting period: {page.get('reporting_period') or 'unconfirmed'}. "
+                     "Original filename is citation-only; transcribe printed dates, not inferred ones.")
         errors = []
         content_error = False
         for model in models:

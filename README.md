@@ -282,6 +282,12 @@ Custom division formulas can also be registered in JSON using `"formula": {"nume
 
 For driver questions, for example "What could be affecting ICICI Bank's NIM in Q1-Q4 FY26?", the structured table supplies the numerical backbone and separate cited source research explains management-reported drivers versus analytical hypotheses. Follow-up questions can inherit company, metric and dates from the last completed chat. The default answer is concise; source passages, unverified candidates and retrieval diagnostics are available under the web answer's detailed evidence section, or via `audit=True` in Python.
 
+Multi-company driver research uses separate period-specific commentary retrieval for each company. The local reader is confined to that company's evidence, rather than answering the peer comparison in isolation. A comparative synthesis is accepted only when it cites each requested company, and the independent readings are retained even if synthesis fails. Length-limited batches receive a bounded retry; unsuccessful batches do not erase successful ones. If model analysis fails or is disabled, the engine can show verbatim, metric-related excerpts from contemporary source filings, clearly labeled as excerpts rather than verified causal conclusions. Reading failures are distinguished from missing evidence and recorded in the audit section. This query-side change does not require re-ingestion.
+
+Open-ended investment research also supports questions such as “What are the alpha drivers, which product lines earn the most, and what could hurt valuation?” Each explicit question gets an independent evidence search. Planner suggestions enrich search terms rather than create nonexistent numerical metrics. The final reader can interpret business strategy, competitive advantages and conditional valuation implications, while distinguishing reported facts, management statements, analysis and assumptions. A revenue breakdown is not evidence of product profitability: when only revenue is disclosed, report that proxy and its limitations. If the model is unavailable or incomplete, a clearly labelled extractive research brief can retain source passages and directly supported business-revenue breakdowns.
+
+Research queries deduplicate source pages, batch query embeddings, compact duplicate source text and use conservative token-aware context packing, with actual prompt-token checks and bounded retries. Distinct selected evidence is preserved rather than silently truncated. A focused follow-up read repairs missing explicit questions instead of rerunning the entire search. The audit records planning, retrieval, evidence generation and (in the web application) total elapsed time, allowing performance bottlenecks to be diagnosed on the actual hardware. Use `llm=False` for an offline evidence-only check; the extractive brief is not a substitute for a generated analytical thesis. No new ingestion is required for these query-side changes.
+
 ### 5. Inspect evidence and export
 
 ```python
@@ -366,3 +372,65 @@ V3 is a single-machine research application using local persistent storage and a
 Created and maintained by **Vasanth Pragash**. If using this project in research, software or a publication, please credit the project and link to its repository; see [`CITATION.cff`](CITATION.cff). Contributions and bug reports are welcome; see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 Copyright (c) 2026 Vasanth Pragash. See [`LICENSE`](LICENSE) for the repository license. Third-party dependencies and model weights retain their own licenses, including PyMuPDF's AGPL/commercial licensing options. This repository does not grant rights to third-party source documents or model weights.
+
+
+## Source validation and document management (V3)
+
+New and existing sources are reviewed by content before native ingestion. There is **no maintained company master or synthesized identity registry**: each decision is tied to the original path, SHA-256 edition, expected company, detected issuer and the observed document metadata. A folder name is only a proposed attribution. Static PDF title/identifier checks read up to eight pages; unresolved identity can use at most two offline cover-page OCR calls. An optional local text-model classifier returns a suggested issuer with a literal quote; it cannot approve an ambiguous document automatically. Identity validation is not document authentication.
+
+- `verified`: issuer matches; the reported period/type may still be unconfirmed. No filename period is assumed for reviewed files.
+- `correctable`: issuer matches but a recognized reporting period or document type contradicts the filename. Retrieval uses content metadata, and citations retain the original filename.
+- `conflict`, `uncertain`, `duplicate`, `possible_duplicate`, `missing`: held out of new queries. Resolve in the document manager. Distinct files for the same company/type/period with identical substantial normalized native text are flagged as possible duplicates after native parsing, before model enrichment; they are not assumed to have identical visual data.
+- `approved`: analyst explicitly confirms metadata for that exact file edition. A different digest requires a new review.
+- `excluded`: retains indexed evidence but makes it unavailable to all supported query routes. `deleted`: removes indexed evidence, queues Chroma deletion across model collections, and retains a tombstone preventing automatic re-import. Original files are never deleted or moved.
+- `legacy`: an older index entry without a source decision. It remains accessible until audited or revalidated; preview the legacy audit before applying it. `trusted` is an explicit compatibility mode only for known synthetic/test inputs.
+
+### Review before ingesting, without a model
+
+```python
+from rag_v3 import (validate_documents, list_documents, audit_documents,
+                    approve_document, reclassify_document, exclude_document,
+                    restore_document, delete_document, document_history,
+                    cleanup_document_vectors)
+
+# Optional dry-run over EXISTING cached native pages (no LLM/OCR, no re-ingestion).
+preview = audit_documents(apply=False)
+# audit_documents(apply=True)  # Persists decisions; held sources disappear from queries.
+
+# Inspect current source folders; hashes and cached reviews make repeat runs cheap.
+review = validate_documents(ocr=True)
+# Optional local-model suggestion on uncertain files only:
+# review = validate_documents(model="gemma4:12b", refresh=True)
+
+# Convenient Jupyter display
+import pandas as pd
+frame = pd.DataFrame(list_documents())
+if not frame.empty:
+    display(frame[["id", "expected_company", "assigned_company", "source", "status", "indexed"]])
+```
+
+After inspecting the evidence for a particular ID:
+
+```python
+# Examples only: replace 123 with the selected document's actual ID.
+# approve_document(123, company="SUNPHARMA", document_type="transcript",
+#                  reporting_period="Q1 FY2026", fiscal_end=3)
+# reclassify_document(123, "AUROPHARMA")  # Reuses native pages if same digest/year-end.
+# exclude_document(123)                 # Reversible block on retrieval.
+# restore_document(123)                 # Revalidate the current physical file.
+# delete_document(123)                  # Purges derived data; does not remove the PDF.
+# document_history(123)
+# cleanup_document_vectors()            # Retry any failed physical vector deletions.
+```
+
+Run `injest_v3.ipynb` as usual after resolving validation holds. For an unindexed or restored source, approval makes it eligible for the next ingestion run; it does not run the GPU-heavy enrichment in the GUI. Correcting existing metadata reuses native text and table layouts when safe, but clears potentially misattributed semantic/vision results and requires fresh embeddings where the input changes. A fiscal-year-end change requires re-parsing financial facts. The reported period-end date is derived from the confirmed fiscal period and fiscal-year-end month, not a claim about a printed date.
+
+For a shared drop folder, create `Incoming_documents` alongside the company folders. A unique matching existing folder identifier or explicit exchange symbol can determine the indexed company; a source without either is held for approval. Nothing is automatically renamed or physically relocated. Maintain ordinary company folders if you prefer.
+
+### GUI
+
+Restart `python query_web.py` and open **Manage documents** in the sidebar. Use **Scan source folders** to discover files, optionally select local model fallback, or **Preview legacy audit** to review existing evidence before applying it. Search/filter by company, filename, issuer and status; inspect the identifying quotation and period evidence; approve, correct, exclude, restore, delete, or view audit history. Saved chat answers citing excluded, deleted, revised or corrected documents show a source-review warning; regenerate research and previously exported workbooks. Historical files outside the app are not rewritten.
+
+Document operations are serialized with the GUI query worker. Stop a separate notebook ingestion or query process before destructive maintenance. Chroma is a derived store, so a failed physical deletion is recorded for retry and does not allow stale vectors back into retrieval. Logical deletion is not forensic disk erasure and does not promise immediate SQLite/HNSW disk-space compaction. Retain your own backups before applying a broad audit or deleting indexed evidence.
+
+Only for synthetic examples with explicitly trusted inputs (never for ordinary client data), `run_ingest(..., validate_identity=False)` bypasses classification. It does not override an explicit exclusion or deletion tombstone.

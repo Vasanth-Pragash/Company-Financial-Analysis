@@ -156,7 +156,7 @@ def _indexed_labels(db, stamp, companies):
     """Discover arbitrary source labels from existing native facts, no reindex."""
     with closing(sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True)) as con:
         where = " WHERE f.company IN ("+",".join("?" for _ in companies)+")" if companies else ""
-        sql = "SELECT DISTINCT json_extract(j.value,'$.label') FROM pages p JOIN files f ON p.file_id=f.id JOIN json_each(p.facts) j"+where
+        sql = "SELECT DISTINCT json_extract(j.value,'$.label') FROM pages p JOIN active_files f ON p.file_id=f.id JOIN json_each(p.facts) j"+where
         return tuple(metric_name(label) for (label,) in con.execute(sql,companies) if isinstance(label,str))
 
 

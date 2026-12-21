@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from .cached_layout import recovered_pages
+from .layout_recovery import recovered_pages
 from .layout import qualification
 from .metrics import ALIASES, normalize, metric_name
 from .periods import matches
@@ -111,7 +111,7 @@ def lookup(company="KVB", *, metrics=None, statements=None, periods=None, files=
                                       or (as_list(files) and page["source"] not in as_list(files))
                                       or (as_list(pages) and page["page"] not in as_list(pages))):
             continue
-        if annual_only and "annual" not in page["source"].lower():
+        if annual_only and (page.get("verified_document_type", "annual report" if "annual" in page["source"].lower() else "document") != "annual report"):
             continue
         # Track coverage of the entire selected source, not just matching rows.
         key = (page["company"], page["source"])

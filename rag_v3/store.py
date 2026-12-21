@@ -7,10 +7,8 @@ from pathlib import Path
 
 import zlib
 
-from .documents import document
+from .documents import document, transcript_facts, contents, metadata
 from .layout import extract
-from .narrative import transcript_facts
-from .sources import contents, metadata
 
 ROOT = Path(__file__).resolve().parents[1]
 DATABASE = ROOT / "index_v3" / "financial_v3.sqlite"
@@ -51,6 +49,22 @@ def connect(db=DATABASE):
         CREATE TABLE IF NOT EXISTS selective_pages(
             page_id INTEGER PRIMARY KEY REFERENCES pages ON DELETE CASCADE,
             config TEXT, route TEXT, quality TEXT, details TEXT);
+        CREATE TABLE IF NOT EXISTS document_reviews(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, digest TEXT NOT NULL,
+            expected_company TEXT NOT NULL, assigned_company TEXT NOT NULL, source TEXT NOT NULL,
+            fiscal_end INTEGER NOT NULL, status TEXT NOT NULL, metadata TEXT NOT NULL, updated TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS review_digest ON document_reviews(digest);
+        CREATE TABLE IF NOT EXISTS document_events(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id INTEGER NOT NULL REFERENCES document_reviews(id), action TEXT NOT NULL,
+            details TEXT NOT NULL, created TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS document_vector_cleanup(company TEXT,source TEXT,digest TEXT,
+            PRIMARY KEY(company,source,digest));
+        -- Legacy rows stay readable until audited. A review is authoritative for
+        -- the exact path and edition; excluded/changed/quarantined rows are invisible.
+        CREATE VIEW IF NOT EXISTS active_files AS SELECT f.* FROM files f
+            LEFT JOIN document_reviews r ON r.path=f.path
+            WHERE r.id IS NULL OR (r.digest=f.digest AND r.assigned_company=f.company
+            AND r.fiscal_end=f.fiscal_end AND r.status IN ('verified','correctable','approved','trusted'));
     """)
     return con
 
@@ -58,6 +72,54 @@ def connect(db=DATABASE):
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+# Behavior-preserving module consolidation: old cache component names remain
+# logical revision keys. A normalized owner hash guards each compatibility
+# mapping; if the implementation changes, use a new content fingerprint.
+# Baseline hashes below are from the exact files before consolidation.
+_RELOCATED_REVISIONS = {
+    'documents': (
+        'f69e88c36aa4bdd9202f60585a950d11458924f7b8d400c4e067652f27a5678f',
+        {
+            'documents': 'ee963516b220f520ffb671674fa4429122f7d31933a9b650bb896ae817045d34',
+            'sources': '8595a46f5fa4652df2f0ce2ec0c12e0f63cffa9f741887a6c51e87635b5f896a',
+            'narrative': '310beec96ca14546042eb39e881221b30560e88099303c4c3a631dab8fdd511f',
+        },
+    ),
+    'vision': (
+        'f0bce6ab44d5c436179c4b7ff7675fd599d70a1c8a0d35bf7e435421cfc2eba4',
+        {
+            'unit_review': '14ab1c47ac5153307ff8d8220e328d98d90722e4ab1297cd2b3e99654ea3f25a',
+        },
+    ),
+    'static_recovery': (
+        'b1af8d3b014115b2b61d39fa36579fe017d6b31ae9b7e8c0e8667e547e6f4934',
+        {
+            'static_recovery': '559e94924dbc3b40c377edb696679c63c045a1c196bb584418376f29ca4a5de8',
+            'table_validation': '445af4925e4527593c196696e03cda19ff9c70d5a593c4284769e01bd239d12c',
+        },
+    ),
+    'selective': (
+        '48d8185fba82e016c0a3e1a815561e4e67c20b630299801d524f2f83930e1f15',
+        {
+            'selective': '9c5f1eb6521e0aa3e300b48c826a9cb08185017d6cac6c6a4e46fe4908179d28',
+        },
+    ),
+}
+
+
+def source_revision(component):
+    """Fingerprint a logical ingestion component across module relocation."""
+    for owner, (baseline, revisions) in _RELOCATED_REVISIONS.items():
+        if component not in revisions:
+            continue
+        content = Path(__file__).with_name(owner + ".py").read_bytes()
+        normalized = hashlib.sha256(content.replace(b"\r\n", b"\n")).hexdigest()
+        if normalized == baseline:
+            return revisions[component]
+        return hashlib.sha256(content).hexdigest()
+    return digest(Path(__file__).with_name(component + ".py"))
 
 
 # The previous native cache contains exactly the same coordinate format as the
@@ -95,9 +157,9 @@ def compatible_layout_cache(con, old, version, unit_model):
     return total>0 and total==cached
 
 
-def index_file(con, key, path, checksum, version, fiscal_end, unit_model):
+def index_file(con, key, path, checksum, version, fiscal_end, unit_model, review=None):
     """Commit only after the entire report has been read successfully."""
-    from .unit_review import local_model, review_table_units
+    from .vision import local_model, review_table_units
     from .search import client
 
     if unit_model:
@@ -106,14 +168,27 @@ def index_file(con, key, path, checksum, version, fiscal_end, unit_model):
     count = warnings = n = calls = resolved = 0
     bookmarks = contents(path)
     with con:
+        # Reserve the write transaction and re-check the document decision in
+        # case another process excluded this path since the initial scan.
+        con.execute('BEGIN IMMEDIATE')
+        control=con.execute('SELECT digest,status,assigned_company,fiscal_end FROM document_reviews WHERE path=?',(str(path),)).fetchone()
+        if control and (control['status'] not in {'verified','correctable','approved','trusted'} or control['digest']!=checksum or control['assigned_company']!=key[0] or control['fiscal_end']!=fiscal_end):
+            raise ValueError('Document decision or edition changed while ingestion was preparing; rerun validation.')
         # Cascade invalidation applies only to this file in the active index.
         con.execute("DELETE FROM files WHERE company=? AND source=?", key)
+        con.execute("DELETE FROM files WHERE path=?", (str(path),))
         file_id = con.execute("INSERT INTO files VALUES(NULL,?,?,?,?,?,?)",
                               (*key, str(path), checksum, version, fiscal_end)).lastrowid
         for n, (location, text, tables) in enumerate(document(path), 1):
             info = metadata(key[1], text, bookmarks.get(n, ""), location)
             facts = []
-            if info["document_type"] == "transcript":
+            if review and review.get("status") != "trusted":
+                info["document_type"] = review.get("document_type") or "document"
+                info["reporting_period"] = review.get("reporting_period", "")
+                if info["document_type"] == "transcript" and info["reporting_period"]:
+                    from .document_validation import verified_transcript_facts
+                    facts.extend(verified_transcript_facts(info["reporting_period"], text, fiscal_end))
+            elif info["document_type"] == "transcript":
                 facts.extend(transcript_facts(key[1], text, fiscal_end))
             for table in tables:
                 cells = list(extract(table, fiscal_end, info["bookmark"] or location))
@@ -134,6 +209,8 @@ def index_file(con, key, path, checksum, version, fiscal_end, unit_model):
                         (page_id, json.dumps(info), layout))
         if not n:
             raise ValueError(f"No pages found in {path.name}")
+        if digest(path)!=checksum:
+            raise ValueError(f"Source changed during parsing: {path.name}")
     summary = f"{n} pages, {count} cells, {warnings} low-text pages"
     if unit_model:
         summary += f", {calls} Ollama calls, {resolved} units for review"
@@ -141,8 +218,10 @@ def index_file(con, key, path, checksum, version, fiscal_end, unit_model):
 
 
 def ingest(company="KVB", *, folder=None, db=DATABASE, fiscal_end=3, force=False,
-           files=None, unit_model=None):
-    """Re-index new or changed documents. A partial run keeps all other files."""
+           files=None, unit_model=None, validate_identity=True, validation_model=None,
+           validation_ocr=True, routes=None):
+    """Validate and index changed sources. Explicit trusted inputs may opt out of identity checks."""
+    from .document_manager import (ACTIVE, BLOCKED, validate_source, review_row, queue_vectors, cleanup_document_vectors, save_review, check_text_duplicate)
     if fiscal_end not in range(1, 13):
         raise ValueError("Use a fiscal year end month from 1 to 12.")
     folder = Path(folder or ROOT / f"{company}_documents").resolve()
@@ -153,43 +232,85 @@ def ingest(company="KVB", *, folder=None, db=DATABASE, fiscal_end=3, force=False
     # Retain its previous store revision so previously ingested pages survive.
     native_store_revision = "98082e74748b4c1676156566a9edf1aeaac296fdd6f5ac88df74f2474eabf3fc"
     version = "".join(native_store_revision if m == "store" else
-                      digest(Path(__file__).with_name(m + ".py"))
+                      source_revision(m)
                       for m in ("amounts", "periods", "layout", "store", "unit_review",
                                 "sources", "documents", "narrative"))
     if unit_model:
         version += "|" + unit_model
     paths = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*")
              if p.is_file() and not p.name.startswith("~$") and p.suffix.lower() in SUPPORTED | {".ppt"}}
-    if not paths:
-        raise ValueError(f"No documents in {folder}")
     selected = [files] if isinstance(files, str) else files
+    if selected is not None and set(selected)-set(paths):
+        raise FileNotFoundError(f"Unknown source files: {sorted(set(selected)-set(paths))}")
     con = connect(db)
     results = []
     try:
-        for source in sorted(selected or paths):
-            path = paths[source]
-            checksum = digest(path)
-            key = (company, source)
-            old = con.execute("SELECT * FROM files WHERE company=? AND source=?", key).fetchone()
-            # A normal refresh can reuse the model-assisted result. Enabling a
-            # model for a rules-only file must run the extra pass at least once.
+        for source in sorted(paths if selected is None else selected):
+            path = paths[source].resolve()
+            try:
+                checksum = digest(path)
+            except OSError as error:
+                previous=review_row(con,path)
+                if not previous or previous['status'] not in BLOCKED:
+                    with con:
+                        save_review(con,path,previous['digest'] if previous else '',company,source,fiscal_end,
+                                    dict(status='error',issues=[f'Source could not be read: {error}']),action='read_error')
+                print(f"  {source} | held out: unreadable source",flush=True)
+                continue
+            review = validate_source(con,path,checksum,company,source,fiscal_end,
+                                     model=validation_model,ocr=validation_ocr,trusted=not validate_identity)
+            if review["status"] not in ACTIVE:
+                print(f"  {source} | held out: {review['status']} ({'; '.join(review['metadata'].get('issues', []))})",flush=True)
+                continue
+            assigned, end = review["assigned_company"], review["fiscal_end"]
+            key = (assigned, source)
+            old = con.execute("SELECT * FROM files WHERE company=? AND source=?",key).fetchone()
+            if old and old["path"] != str(path):
+                review['metadata'].update(status='conflict',issues=[f'Filename collision for {assigned}; rename or review the source.'])
+                with con:
+                    save_review(con,path,checksum,company,source,end,review['metadata'],assigned=assigned,action='collision')
+                print(f"  {source} | held out: filename collision for {assigned}",flush=True)
+                continue
             cached = old and (old["version"] == version or
                               (not unit_model and old["version"].startswith(version + "|")))
             if not force and not cached:
                 cached = compatible_layout_cache(con,old,version,unit_model)
             if (not force and cached and old["digest"] == checksum
-                    and old["fiscal_end"] == fiscal_end and old["path"] == str(path)):
-                results.append((source, "cached"))
-                continue
-
-            summary = index_file(con, key, path, checksum, version, fiscal_end, unit_model)
-            results.append((source, summary))
+                    and old["fiscal_end"] == end and old["path"] == str(path)):
+                summary = "cached"
+            else:
+                with con:
+                    queue_vectors(con,[dict(f) for f in con.execute("SELECT * FROM files WHERE path=? OR (company=? AND source=?)",(str(path),*key))])
+                try:
+                    summary = index_file(con,key,path,checksum,version,end,unit_model,review['metadata'])
+                except Exception as error:
+                    if not validate_identity:
+                        raise
+                    current=review_row(con,path)
+                    if current and current['status'] not in BLOCKED:
+                        details=dict(current['metadata'],status='error',issues=[*current['metadata'].get('issues',[]),f'Native extraction failed: {type(error).__name__}: {error}'])
+                        with con:
+                            save_review(con,path,checksum,company,source,end,details,assigned=assigned,action='extraction_error')
+                    print(f"  {source} | held out: extraction error ({error})",flush=True)
+                    continue
+            if validate_identity:
+                review=check_text_duplicate(con,review)
+                if review['status'] not in ACTIVE:
+                    print(f"  {source} | held out: {review['status']}",flush=True)
+                    continue
+            results.append((source,summary))
+            if routes is not None:
+                routes.append((assigned,source,summary))
         if files is None:
-            # Prune only on a complete, successful folder scan.
+            # Prune by actual folder ownership, not company; reclassified sources may live elsewhere.
             with con:
-                for row in con.execute("SELECT id,source FROM files WHERE company=?", (company,)).fetchall():
-                    if row["source"] not in paths:
-                        con.execute("DELETE FROM files WHERE id=?", (row["id"],))
+                for row in con.execute("SELECT * FROM files").fetchall():
+                    if Path(row['path']).is_relative_to(folder) and Path(row['path']) not in paths.values():
+                        queue_vectors(con,[dict(row)])
+                        con.execute("DELETE FROM files WHERE id=?",(row['id'],))
+        cleanup = cleanup_document_vectors(db=db)
+        if cleanup['pending']:
+            print(f"Vector deletion pending: {cleanup.get('error','retry cleanup_document_vectors()')}",flush=True)
         return results
     finally:
         con.close()
@@ -206,12 +327,17 @@ def pages(company="KVB", *, files=None, pages=None, db=DATABASE):
     companies, requested, numbers = map(as_list, (company, files, pages))
     con = connect(db)
     try:
-        docs = [dict(r) for r in con.execute("SELECT * FROM files ORDER BY company,source")
+        docs = [dict(r) for r in con.execute("SELECT * FROM active_files ORDER BY company,source")
                 if (not companies or r["company"] in companies) and (not requested or r["source"] in requested)]
         missing = (set(companies) - {r["company"] for r in docs}) | (set(requested) - {r["source"] for r in docs})
         if missing or not docs:
             raise LookupError(f"Not indexed for this selection: {missing}. Run injest_v3 first.")
         for doc in docs:
+            review = con.execute('SELECT metadata,status FROM document_reviews WHERE path=? AND digest=?',(doc['path'],doc['digest'])).fetchone()
+            if review and review['status'] != 'trusted':
+                identity = json.loads(review['metadata'])
+                doc.update(issuer=identity.get('issuer',''), reporting_period=identity.get('reporting_period',''),
+                           verified_document_type=identity.get('document_type','document'))
             query = """SELECT p.id AS page_id,page,location,body,warning,p.facts,
                               metadata,markdown,vision_model,vision_status,vision_facts,
                               s.config AS semantic_config,s.status AS semantic_status,
@@ -226,6 +352,9 @@ def pages(company="KVB", *, files=None, pages=None, db=DATABASE):
             for row in con.execute(query, (doc["id"],)):
                 if not numbers or row["page"] in numbers:
                     data = {**doc, **dict(row), **json.loads(row["metadata"])}
+                    if "verified_document_type" in doc:
+                        data['document_type'] = doc['verified_document_type']
+                        data['reporting_period'] = doc['reporting_period']
                     data["native_facts"] = row["facts"]
                     if row["semantic_status"] in {"complete", "review", "partial", "native"}:
                         from .semantic import merge_facts

@@ -13,6 +13,7 @@
     <aside class="sidebar" id="sidebar">
       <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>Company Financial Analysis</strong></div></div>
       <button class="new-chat" id="new-chat"><span class="plus">+</span> New conversation <span class="shortcut">Ctrl K</span></button>
+      <button id="documents-open" class="document-open" type="button">Manage documents</button>
       <div class="search-box"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search conversations" aria-label="Search conversations"></div>
       <div class="history-heading">Conversations</div>
       <nav class="history" id="history" aria-label="Saved conversations"></nav>
@@ -64,6 +65,23 @@
       </div>
     </main>
   </div>
+  <dialog id="documents-dialog" class="documents-dialog">
+    <div class="documents-header"><div><h2>Document management</h2><p>Review source identity, correct metadata and control what the financial index can use.</p></div><button id="documents-close" class="secondary" type="button">Close</button></div>
+    <div class="documents-toolbar">
+      <button id="documents-scan" class="primary" type="button">Scan source folders</button>
+      <button id="documents-audit" class="secondary" type="button">Preview legacy audit</button>
+      <button id="documents-apply" class="secondary" type="button">Apply legacy audit</button>
+      <button id="documents-cleanup" class="secondary" type="button">Retry vector cleanup</button>
+      <label><input type="checkbox" id="documents-model"> Local model fallback</label>
+    </div>
+    <p class="documents-hint">Scans validate without indexing. Approved new or restored files are indexed on your next ingestion run. Original files are never moved or deleted. Stop notebook ingestion before changing source records.</p>
+    <p id="documents-status" role="status" aria-live="polite"></p>
+    <div class="documents-filters"><input id="documents-search" type="search" placeholder="Search company, name, path or issuer" aria-label="Filter documents"><select id="documents-filter" aria-label="Filter by status"><option value="all">All statuses</option><option value="review">Needs review</option><option value="active">Verified / approved</option><option value="legacy">Legacy</option><option value="excluded">Excluded</option><option value="deleted">Deleted</option></select></div>
+    <div class="documents-layout">
+      <div class="documents-list" id="documents-list" aria-label="Documents"></div>
+      <div class="document-detail" id="document-detail"><p>Select a document to inspect its evidence and actions.</p></div>
+    </div>
+  </dialog>
   <dialog id="action-dialog"><div class="dialog-content"><h2 id="action-title"></h2><p id="action-description"></p><input id="rename-title" class="hidden" maxlength="100" aria-label="Conversation title"><div class="dialog-buttons"><button id="action-cancel" class="secondary">Cancel</button><button id="action-confirm" class="primary">Confirm</button></div></div></dialog>
   <dialog id="menu-dialog"><div class="dialog-content menu-content"><h2>Conversation</h2><button id="rename-menu" class="menu-action">Rename conversation</button><button id="export-menu" class="menu-action">Export this conversation</button><button id="delete-menu" class="menu-action danger-text">Delete conversation</button><button id="menu-cancel" class="secondary">Cancel</button></div></dialog>
   <dialog id="import-dialog"><div class="dialog-content import-content"><h2>Import chat backup</h2><p>Restore conversations, charts, citations and generated workbooks from a trusted ZIP backup. Restored conversations are added as new copies; existing chats and the financial index are not replaced.</p><label class="file-label" for="backup-file">Backup ZIP file</label><input id="backup-file" type="file" accept=".zip,application/zip"><p class="backup-limit">Maximum backup size: 128 MiB. Original reports and embeddings are not included.</p><p id="import-status" class="import-status" role="status" aria-live="polite"></p><div class="dialog-buttons"><button id="import-cancel" class="secondary">Cancel</button><button id="import-confirm" class="primary" disabled>Import chats</button></div></div></dialog>

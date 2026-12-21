@@ -131,6 +131,7 @@ function renderMessage(message) {
     const scroll=el("div","table-scroll"); table.before(scroll); scroll.append(table);
     scroll.tabIndex=0; scroll.setAttribute("aria-label","Scrollable financial table");
   }
+  if (message.stale_sources?.length) main.append(el("div","document-warning","Source review warning: one or more cited reports were changed, reclassified, excluded or deleted. Re-run this research before using the saved answer or workbook. " + message.stale_sources.join("; ")));
   main.append(answer);
   for (const chart of message.charts||[]) main.append(renderChart(chart));
   if (message.download) {
@@ -422,3 +423,98 @@ document.addEventListener("keydown",event=>{if((event.ctrlKey||event.metaKey)&&e
 let resizeTimer;window.addEventListener("resize",()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>document.querySelectorAll(".chart-area canvas").forEach(drawChart),140);});
 buildSuggestions([]);loadInfo();loadChats();
 const previous=localStorage.getItem("query-v3-active-chat");if(previous)openChat(previous);else setView();
+
+
+// Document management keeps all file operations on the local server. Original
+// reports are never modified by these controls.
+const docsState={rows:[], selected:null, busy:false};
+const activeDocStates=new Set(["verified","correctable","approved","trusted"]);
+const reviewDocStates=new Set(["uncertain","conflict","duplicate","possible_duplicate","correctable","legacy","trusted","missing","error"]);
+function documentStatus(text){$("documents-status").textContent=text;}
+function documentBusy(busy){
+  docsState.busy=busy;
+  $("documents-dialog").querySelectorAll("button,input,select").forEach(node=>node.disabled=busy);
+}
+function visibleDocuments(){
+  const filter=$("documents-filter").value, term=$("documents-search").value.trim().toLowerCase();
+  return docsState.rows.filter(d=>{
+    const m=d.metadata||{};
+    const status=filter==="all" || (filter==="review"?reviewDocStates.has(d.status):filter==="active"?activeDocStates.has(d.status):d.status===filter);
+    return status && (!term || [d.source,d.path,d.assigned_company,d.expected_company,m.issuer].some(v=>String(v||"").toLowerCase().includes(term)));
+  });
+}
+function docBadge(status){return el("span","doc-badge doc-"+status,status.replaceAll("_"," "));}
+function renderDocumentList(){
+  const list=$("documents-list"), rows=visibleDocuments();list.replaceChildren();
+  const summary=el("div","document-list-summary",`${rows.length} of ${docsState.rows.length} documents`);list.append(summary);
+  if(!rows.length){list.append(el("p","document-empty","No matching documents. Scan source folders to find new files."));return;}
+  for(const d of rows){
+    const button=el("button","document-row"+(docsState.selected===d.path?" selected":""));button.type="button";
+    const top=el("div","document-row-top");top.append(el("strong","",d.source),docBadge(d.status));
+    button.append(top,el("span","document-row-meta",`${d.assigned_company} | ${d.metadata?.reporting_period||"Period unconfirmed"} | ${d.indexed?"Indexed":"Not available to queries"}`));
+    button.onclick=()=>{docsState.selected=d.path;renderDocumentList();renderDocumentDetail(d);};list.append(button);
+  }
+}
+function documentField(label,value){const line=el("div","document-field");line.append(el("span","",label),el("strong","",value||"Unconfirmed"));return line;}
+function docInput(label,value,type="text"){
+  const wrap=el("label","doc-form-field",label), input=el("input");input.type=type;input.value=value??"";wrap.append(input);return [wrap,input];
+}
+function renderDocumentDetail(d){
+  const detail=$("document-detail");detail.replaceChildren();const m=d.metadata||{};
+  const heading=el("div","document-detail-head");heading.append(el("h3","",d.source),docBadge(d.status));detail.append(heading);
+  detail.append(documentField("Original location",d.path),documentField("Expected company",d.expected_company),documentField("Assigned company",d.assigned_company),documentField("Detected issuer",m.issuer),documentField("Document type",m.document_type),documentField("Reporting period",m.reporting_period),documentField("Derived period end",m.reporting_period_end),documentField("Index access",d.indexed?"Available to queries":"Not available to queries"));
+  if(m.evidence)detail.append(el("h4","","Source evidence"),el("blockquote","document-quote",m.evidence));
+  if(m.period_evidence)detail.append(documentField("Period evidence",m.period_evidence));
+  if(m.issues?.length){const ul=el("ul","document-issues");for(const issue of m.issues)ul.append(el("li","",issue));detail.append(ul);}
+  if(m.identifiers){const values=Object.entries(m.identifiers).filter(([,v])=>v?.length).map(([k,v])=>k.toUpperCase()+": "+v.join(", "));if(values.length)detail.append(documentField("Printed identifiers",values.join(" | ")));}
+  if(m.model_suggestion){detail.append(el("h4","","Unconfirmed model suggestion"),el("p","",Object.entries(m.model_suggestion).map(([k,v])=>`${k}: ${v}`).join(" | ")));}
+  if(!d.id){detail.append(el("p","documents-hint","Legacy source. Apply the legacy audit to enable management actions."));return;}
+  if(!["excluded","deleted"].includes(d.status)){
+    const form=el("div","document-form");form.append(el("h4","","Confirm or correct metadata"));
+    const [companyWrap,company]=docInput("Company identifier",d.assigned_company),[periodWrap,period]=docInput("Fiscal reporting period",m.reporting_period||""),[endWrap,end]=docInput("Fiscal year-end month",d.fiscal_end,"number");end.min=1;end.max=12;period.placeholder="e.g. Q1 FY2026 (or leave blank)";
+    const typeWrap=el("label","doc-form-field","Document type"), type=el("select");for(const value of ["document","annual report","presentation","transcript","results"]){const option=el("option","",value);option.value=value;type.append(option);}type.value=m.document_type||"document";typeWrap.append(type);
+    const approve=el("button","primary","Confirm metadata");approve.onclick=()=>{if(confirm("Confirm these identifiers for this exact file edition? Existing company-dependent model evidence may be cleared and rebuilt on the next ingestion."))runDocumentAction("approve",{id:d.id,company:company.value,reporting_period:period.value,document_type:type.value,fiscal_end:Number(end.value)});};form.append(companyWrap,typeWrap,periodWrap,endWrap,approve);detail.append(form);
+  }
+  const actions=el("div","document-detail-actions");
+  for(const [action,label,message] of [
+    ...(d.status==="excluded"||d.status==="deleted"?[["restore","Restore / revalidate","Revalidate this original document? It may need to be ingested again."]]:[["exclude","Exclude from queries","Exclude this document? The extracted data is kept but cannot be queried."]]),
+    ...(d.status!=="deleted"?[["delete","Delete indexed data","Permanently remove indexed pages, facts and associated embeddings? The original document remains on disk and will not automatically re-ingest."]]:[]),
+    ["history","View audit history",""]]){
+    const button=el("button",action==="delete"?"secondary danger-text":"secondary",label);
+    button.onclick=()=>{if(!message || confirm(message))runDocumentAction(action,{id:d.id});};actions.append(button);
+  }
+  detail.append(actions);
+}
+async function refreshDocuments(){
+  const data=await api("/api/documents");docsState.rows=data.documents;renderDocumentList();
+  const current=docsState.rows.find(d=>d.path===docsState.selected);
+  if(current)renderDocumentDetail(current);else $("document-detail").replaceChildren(el("p","","Select a document to see its evidence and actions."));
+}
+async function runDocumentAction(action,data={}){
+  if(docsState.busy)return;documentBusy(true);documentStatus(action==="scan"?"Scanning document headers; uncertain reports may need OCR…":"Working on document index…");
+  try{
+    const result=await api("/api/documents/"+action,"POST",data);
+    if(action==="audit"&&!result.applied){
+      const counts={};for(const row of result.audit)counts[row.status]=(counts[row.status]||0)+1;
+      const detail=$("document-detail");detail.replaceChildren(el("h3","","Audit preview — no changes made"),el("p","",Object.entries(counts).map(([k,v])=>`${v} ${k}`).join(" | ")||"No indexed sources"));
+      for(const row of result.audit.filter(r=>! ["verified","approved"].includes(r.status))){detail.append(documentField(row.source,`${row.status}: ${(row.issues||[]).join("; ")}`));}
+      documentStatus("Preview completed. Apply the audit to enforce its review decisions.");
+    }else if(action==="history"){
+      const detail=$("document-detail"),history=el("div","document-history");history.append(el("h4","","Audit history"));
+      for(const item of result.result)history.append(el("p","",`${item.created} | ${item.action} | ${item.details}`));detail.append(history);documentStatus("History loaded.");
+    }else{
+      await refreshDocuments();await loadInfo();
+      const pending=result.result?.pending??result.result?.vector_cleanup?.pending??result.pending??0;
+      documentStatus(pending?`Completed. ${pending} vector deletion(s) pending; retry cleanup. Excluded evidence is blocked from queries.`:action==="approve"?"Metadata confirmed. Run ingestion for any pending extraction or embeddings.":"Document operation completed.");
+      if(state.chat)openChat(state.chat.id);
+    }
+  }catch(error){documentStatus(error.message);}finally{documentBusy(false);}
+}
+$("documents-open").onclick=async()=>{sidebar(false);$("documents-dialog").showModal();documentStatus("Loading documents…");try{await refreshDocuments();documentStatus("");}catch(error){documentStatus(error.message);}};
+$("documents-close").onclick=()=>$("documents-dialog").close();
+$("documents-dialog").addEventListener("cancel",e=>{if(docsState.busy)e.preventDefault();});
+$("documents-search").oninput=renderDocumentList;$("documents-filter").onchange=renderDocumentList;
+$("documents-scan").onclick=()=>runDocumentAction("scan",{model_fallback:$("documents-model").checked,refresh:true});
+$("documents-audit").onclick=()=>runDocumentAction("audit",{apply:false});
+$("documents-apply").onclick=()=>{if(confirm("Apply the legacy audit? Conflicting, duplicate and uncertain indexed sources will be hidden from new queries."))runDocumentAction("audit",{apply:true});};
+$("documents-cleanup").onclick=()=>runDocumentAction("cleanup");

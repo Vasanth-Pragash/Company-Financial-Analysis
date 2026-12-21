@@ -9,6 +9,8 @@ from aiohttp import web
 
 from rag_v3.query_plan import catalog
 from rag_v3.store import ROOT, DATABASE
+from rag_v3 import document_manager as documents
+from .presentation import stale_sources
 from .backup import BackupError, MAX_ARCHIVE_BYTES, make_backup, restore_backup
 from .presentation import markdown_html, source_image
 from .storage import ChatStore
@@ -21,15 +23,18 @@ DB = web.AppKey("db",Path)
 DATA_DIR = web.AppKey("data_dir",Path)
 DEFAULTS = web.AppKey("defaults",dict)
 STORE = web.AppKey("store",ChatStore)
+INDEX_LOCK = web.AppKey("index_lock",asyncio.Lock)
+SOURCE_ROOT = web.AppKey("source_root",Path)
 
 
-def public_message(message):
+def public_message(message, db=None):
     payload = message["payload"]
     return {**{key:message[key] for key in ("id","seq","role","content","status","progress","created","standalone")},
             "html":markdown_html(message["content"],payload.get("sources",[])) if message["role"]=="assistant" else "",
             "audit_html":markdown_html(payload.get("audit",""),payload.get("sources",[])),
             "charts":payload.get("charts",[]),"sources":[{key:source[key] for key in ("company","file","location","preview")} for source in payload.get("sources",[])],
-            "visual_request":payload.get("visual_request",False),"download":payload.get("download",False)}
+            "visual_request":payload.get("visual_request",False),"download":payload.get("download",False),
+            "stale_sources":stale_sources(message,db) if db is not None else []}
 
 
 @web.middleware
@@ -66,10 +71,11 @@ async def local_security(request, handler):
 async def worker_loop(app):
     while True:
         try:
-            job = await asyncio.to_thread(app[STORE].claim)
-            if job:
-                await asyncio.to_thread(run_job,app[STORE],job,app[DB],app[DATA_DIR],app[DEFAULTS])
-            else:
+            async with app[INDEX_LOCK]:
+                job = await asyncio.to_thread(app[STORE].claim)
+                if job:
+                    await asyncio.to_thread(run_job,app[STORE],job,app[DB],app[DATA_DIR],app[DEFAULTS])
+            if not job:
                 await asyncio.sleep(.65)
         except Exception:
             LOG.exception("Background query queue encountered an error")
@@ -172,7 +178,7 @@ async def messages(request):
     chat = get_chat(request)
     before = integer(request.query.get("before"),2**63-1,1,2**63-1)
     rows = request.app[STORE].messages(chat["id"],before,61)
-    return web.json_response({"chat":chat,"messages":[public_message(row) for row in rows[-60:]],
+    return web.json_response({"chat":chat,"messages":[public_message(row,request.app[DB]) for row in rows[-60:]],
                               "more":len(rows)>60})
 
 
@@ -195,7 +201,7 @@ async def add_message(request):
 
 
 async def message(request):
-    return web.json_response(public_message(get_message(request)))
+    return web.json_response(public_message(get_message(request),request.app[DB]))
 
 
 async def preview(request):
@@ -253,13 +259,63 @@ async def import_chats(request):
     return web.json_response(result,status=201)
 
 
-def make_app(*, db=DATABASE, data_dir=ROOT/"web_data", defaults=None, worker=True):
+async def document_list(request):
+    rows = await asyncio.to_thread(documents.list_documents,db=request.app[DB])
+    return web.json_response({'documents':rows})
+
+
+async def document_action(request):
+    """Only fixed operations over known document IDs, not arbitrary files or shell commands."""
+    data = await read_json(request)
+    action = request.match_info['action']
+    db = request.app[DB]
+    lock = request.app[INDEX_LOCK]
+    if lock.locked():
+        raise web.HTTPConflict(text='Research or document maintenance is running. Try again when it finishes.')
+    async with lock:
+        try:
+            if action=='scan':
+                model=request.app[DEFAULTS]['model'] if data.get('model_fallback') is True else None
+                result=await asyncio.to_thread(documents.validate_documents,db=db,root=request.app[SOURCE_ROOT],model=model,refresh=data.get('refresh') is True)
+                return web.json_response({'documents':result})
+            if action=='audit':
+                applied=data.get('apply') is True
+                result=await asyncio.to_thread(documents.audit_documents,db=db,apply=applied)
+                return web.json_response({'audit':result,'applied':applied})
+            if action=='cleanup':
+                return web.json_response(await asyncio.to_thread(documents.cleanup_document_vectors,db=db))
+            doc_id=data.get('id')
+            if type(doc_id) is not int or doc_id<1:
+                raise ValueError('Select a validated document first.')
+            operations={'exclude':documents.exclude_document,'delete':documents.delete_document,
+                        'restore':documents.restore_document,'approve':documents.approve_document,
+                        'history':documents.document_history}
+            if action not in operations:
+                raise ValueError('Unknown document operation.')
+            options={}
+            if action=='approve':
+                for key in ('company','reporting_period','document_type'):
+                    if key in data:
+                        if not isinstance(data[key],str) or len(data[key])>100:
+                            raise ValueError('Invalid document metadata.')
+                        options[key]=data[key]
+                if 'fiscal_end' in data:
+                    options['fiscal_end']=data['fiscal_end']
+            result=await asyncio.to_thread(operations[action],doc_id,db=db,**options)
+            return web.json_response({'result':result})
+        except (ValueError,TypeError,LookupError,OSError) as error:
+            raise web.HTTPBadRequest(text=str(error))
+
+
+def make_app(*, db=DATABASE, data_dir=ROOT/"web_data", defaults=None, worker=True, source_root=ROOT):
     app = web.Application(middlewares=[local_security],client_max_size=64*1024)
     app[DB],app[DATA_DIR] = Path(db),Path(data_dir)
     app[DEFAULTS] = {**DEFAULT_SETTINGS,**(defaults or {})}
+    app[INDEX_LOCK],app[SOURCE_ROOT] = asyncio.Lock(),Path(source_root)
     app[STORE] = ChatStore(app[DATA_DIR]/"conversations.sqlite")
     app.add_routes([
         web.get("/",index),web.get("/api/info",info),web.get("/api/chats",chats),
+        web.get("/api/documents",document_list),web.post("/api/documents/{action}",document_action),
         web.post("/api/chats",create_chat),web.get("/api/chats/{chat_id}/messages",messages),
         web.get("/api/backups/export",export_chats),web.post("/api/backups/import",import_chats),
         web.get("/api/chats/{chat_id}/export",export_chats),

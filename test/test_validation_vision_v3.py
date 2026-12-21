@@ -127,7 +127,7 @@ class ValidationVisionTests(unittest.TestCase):
         path = self.root / "Report.pdf"
         db = self.root / "cache.sqlite"
         table_pdf(path, duplicate=True)
-        ingest("TEST", folder=self.root, db=db, files=path.name)
+        ingest("TEST", folder=self.root, db=db, files=path.name, validate_identity=False)
         previous = config_key(["primary"], "auto", 8192, 2048, 4096, 1600, None, None, legacy_routing=True)
         with closing(sqlite3.connect(db)) as connection, connection:
             page_id = connection.execute("SELECT id FROM pages").fetchone()[0]

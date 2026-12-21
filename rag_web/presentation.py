@@ -142,12 +142,13 @@ def references(text, db):
                                for match in CITATION.finditer(text.replace("\\|","|"))))
     if not found:
         return []
-    con = sqlite3.connect(db)
+    from rag_v3.store import connect
+    con = connect(db)
     con.row_factory = sqlite3.Row
     try:
         result = []
         for company, source, location in found:
-            row = con.execute("""SELECT p.id,p.page,f.path,f.digest FROM pages p JOIN files f
+            row = con.execute("""SELECT p.id,p.page,f.path,f.digest FROM pages p JOIN active_files f
                 ON p.file_id=f.id WHERE f.company=? AND f.source=? AND p.location=?""",
                 (company,source,location)).fetchone()
             if row:
@@ -162,10 +163,11 @@ def references(text, db):
 def source_image(db, source):
     """Only render an indexed page from the same report edition."""
     from rag_v3.reader import page_image
-    con = sqlite3.connect(db)
+    from rag_v3.store import connect
+    con = connect(db)
     con.row_factory = sqlite3.Row
     try:
-        row = con.execute("""SELECT f.path,f.digest,p.page FROM pages p JOIN files f ON f.id=p.file_id
+        row = con.execute("""SELECT f.path,f.digest,p.page FROM pages p JOIN active_files f ON f.id=p.file_id
             WHERE p.id=? AND f.company=? AND f.source=? AND p.location=?""",
             (source["page_id"],source["company"],source["file"],source["location"])).fetchone()
     finally:
@@ -175,3 +177,27 @@ def source_image(db, source):
     if row["digest"] != source.get("digest") or digest(Path(row["path"])) != row["digest"]:
         raise LookupError("The original report changed. Re-ingest it before previewing.")
     return page_image(dict(row))
+
+
+def stale_sources(message, db):
+    """Historical answers/exports are not silently rewritten after source maintenance."""
+    sources=message.get('payload',{}).get('sources',[])
+    if not sources and not message.get('payload',{}).get('download'):
+        return []
+    if not Path(db).is_file():
+        return ['Financial index unavailable; verify saved citations.']
+    from rag_v3.store import connect
+    con=connect(db)
+    try:
+        stale=[]
+        if not sources and message.get('payload',{}).get('download'):
+            if con.execute("SELECT 1 FROM document_events WHERE action IN ('delete','exclude','approve','audit','missing') AND julianday(created)>julianday(?) LIMIT 1",(message.get('created',''),)).fetchone():
+                stale.append('The index changed after this workbook was generated; verify its inputs.')
+        for source in sources:
+            row=con.execute('''SELECT f.digest,r.status,r.updated FROM active_files f
+              LEFT JOIN document_reviews r ON f.path=r.path WHERE f.company=? AND f.source=?''',(source['company'],source['file'])).fetchone()
+            if not row or row['digest']!=source.get('digest') or (row['status'] in {'approved','correctable'} and con.execute('SELECT julianday(?)>julianday(?)',(row['updated'],message.get('created',''))).fetchone()[0]):
+                stale.append(f"{source['company']} / {source['file']}")
+        return list(dict.fromkeys(stale))
+    finally:
+        con.close()

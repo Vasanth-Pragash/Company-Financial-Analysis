@@ -87,7 +87,7 @@ SQLite holds evidence; Chroma holds a derived index, not a second ingestion auth
 
 ### 1. Discover and parse
 
-`pipeline.run_ingest_batch()` discovers selected companies/files and coordinates the stages. `documents.py`, `layout.py`, `periods.py`, `amounts.py` and `narrative.py` handle native text, tables, locations, numeric cells, currencies/units and fiscal periods. `store.py` writes per-file extraction checkpoints and artifacts. Hash and parser/fiscal configuration checks permit unchanged files to be reused.
+`pipeline.run_ingest_batch()` discovers selected companies/files and coordinates the stages. `documents.py`, `layout.py`, `periods.py` and `amounts.py` handle native text, tables, locations, numeric cells, currencies/units and fiscal periods. `store.py` writes per-file extraction checkpoints and artifacts. Hash and parser/fiscal configuration checks permit unchanged files to be reused.
 
 ### 2. Route pages and recover evidence
 
@@ -116,14 +116,14 @@ flowchart TD
 - Simple charts may yield defensible native evidence when their printed values and label/legend associations are explicit. Ambiguous chart geometry alone is not treated as an exact reported number.
 - Scanned pages use available CPU OCR (Tesseract or the Windows OCR helper) where applicable. Nothing is automatically downloaded for OCR.
 - Unresolved regions are sent to the first available configured visual model. Dense crops are split at real content boundaries where possible, preserving relevant headers/legends.
-- Dated numeric tables are checked by `table_validation.py` for missing period/row/unit relationships, not merely the presence of extracted numbers. Current rules recheck cached coordinates first. Only unresolved eligible tables join the visual queue; compatible old checkpoints are reused until explicitly refreshed (query-time recovery addresses existing gaps).
+- Dated numeric tables are checked by `static_recovery.py` for missing period/row/unit relationships, not merely the presence of extracted numbers. Current rules recheck cached coordinates first. Only unresolved eligible tables join the visual queue; compatible old checkpoints are reused until explicitly refreshed (query-time recovery addresses existing gaps).
 - The visual model is asked for concise literal transcription and delimited observations. Large or dense regions receive a larger output allowance rather than requiring an indefinitely long page response. Usable partial lines, unfinished raw responses and diagnostics remain available for review.
 - A chunk gets a first attempt and at most one retry. After two unsuccessful calls, the rest of that page uses static recovery, not repeated model calls. A confirmed service outage similarly routes remaining work to static recovery. A model inventory failure can stop the model-enabled run before processing begins.
 - Contradicted associations or unsupported visual numeric claims are not promoted to dependable structured facts. Numeric overlap is diagnostic, not independent validation.
 - There are **no** fixed maximum visual pages/file, visual-region quotas, corpus-wide visual-call budgets or corpus execution deadlines in selective mode. Context/output/render dimensions and individual HTTP request timeout remain legitimate operational limits.
 - Per-file checkpoints and periodic commits preserve completed work during interrupted runs. Page states include native, complete, review, partial and failed. None means that a human verified the page. Valid cached results, including flagged results, are reused; explicitly request `refresh_enrichment=True` to revisit selected pages.
 
-The notebook uses one visual-model phase over the selected corpus, followed by a separate embedding phase; the model is released at the end of the visual phase where supported. This reduces repeated model loading/unloading on a single GPU. It does not guarantee any specific throughput. The optional `strategy="exhaustive"` retains the older semantic/vision enrichment route using `enrich.py`, `semantic.py`, `vision.py` and optional `unit_review.py`.
+The notebook uses one visual-model phase over the selected corpus, followed by a separate embedding phase; the model is released at the end of the visual phase where supported. This reduces repeated model loading/unloading on a single GPU. It does not guarantee any specific throughput. The optional `strategy="exhaustive"` retains the older semantic/vision enrichment route using `enrich.py`, `semantic.py` and `vision.py` (including optional unit review).
 
 ### 3. Build or update embeddings
 
@@ -143,7 +143,7 @@ Neither a company argument nor a filename is mandatory in `answer_question()`. T
 
 ### 2. Prefer structured numerical answers
 
-`query.py` coordinates the modes: `auto`, `data`, `search`, `hybrid`, `full`, `vision`. In auto/data mode, `lookup.py` first resolves native facts with source provenance. `statement_query.py` handles statement selection and carefully bounded recovery of multi-page layouts. `comparison.py` assembles multi-company/metric/period tables.
+`query.py` coordinates the modes: `auto`, `data`, `search`, `hybrid`, `full`, `vision`. In auto/data mode, `lookup.py` first resolves native facts with source provenance. `layout_recovery.py` handles statement selection and carefully bounded recovery of multi-page layouts. `comparison.py` assembles multi-company/metric/period tables.
 
 - Actual/historical evidence is the default; forecasts must not be mistaken for reported figures.
 - Financial amounts are normalized with decimal arithmetic and explicit unit multipliers. Model/OCR-only, ambiguous and contradictory values are kept visible as candidates, not silently normalized into trusted data.
@@ -164,7 +164,7 @@ Current partial vector coverage can improve auto-mode matches while lexical retr
 
 `mode="search"` disables query embeddings. `mode="full"` reads the selected indexed document pages. `mode="vision"` explicitly renders original selected PDF/PowerPoint pages in memory for a suitable visual model. Ordinary retrieval uses persisted evidence. It does not regenerate visual embeddings or rerun extraction corpus-wide for every query.
 
-For unresolved structured metric cells, `metric_recovery.py` and `query_visual_recovery.py` scan cached whole-file text and revisit a few likely original PDF tables using native word coordinates or real grid borders. If gaps remain, auto mode can group targeted original-page vision requests across metrics, by default up to three requests per question. Model-located cells must independently match original text or an unambiguous source row/header/column association before reconciliation. Incompatible or image-only unverified claims remain review-only. The interactive request budget does not cap ingestion coverage.
+For unresolved structured metric cells, `metric_recovery.py` scan cached whole-file text and revisit a few likely original PDF tables using native word coordinates or real grid borders. If gaps remain, auto mode can group targeted original-page vision requests across metrics, by default up to three requests per question. Model-located cells must independently match original text or an unambiguous source row/header/column association before reconciliation. Incompatible or image-only unverified claims remain review-only. The interactive request budget does not cap ingestion coverage.
 
 ### 4. Read, answer and cite
 
@@ -180,11 +180,11 @@ Model outputs must use available evidence labels such as `[KVB | Annual report F
 | --- | --- | --- |
 | Unit and period parsing | Preserve reported text and normalize only identified units, scales and periods | Missing/ambiguous context is not invented |
 | Duplicate/conflict handling | Retain candidate sources and flag incompatible/conflicting values | An analyst may need to reconcile restatements or scope |
-| Accounting identities | `checks.py` checks applicable unambiguous balance-sheet totals, cash-flow reconciliation and compatible net-profit relationships | Not every document exposes all compatible components; a passing identity is not a guarantee |
+| Accounting identities | `excel.py` checks applicable unambiguous balance-sheet totals, cash-flow reconciliation and compatible net-profit relationships | Not every document exposes all compatible components; a passing identity is not a guarantee |
 | Source freshness and citations | File digest, page location, original text and review status | Physical PDF numbering may differ from printed numbering |
 | Model isolation | Preserve raw responses separately and review uncertain facts; answers are not written back as verified evidence | Models and OCR may still make errors |
 | Excel output | `excel.py` writes a new workbook with structured financial sheets, Inputs, Sources, Coverage and applicable Checks | Does not invent missing rows; untrusted text is written literally, high-precision values may be text |
-| DCF template bridge | `template.py` inspects existing workbooks, reads ranges and stages evidence in a new copy with RAG_Selected_Files and RAG_Evidence | No automatic approved input mapping or validated DCF calculation engine; complex workbook features should be checked after copying |
+| DCF template bridge | `excel.py` inspects existing workbooks, reads ranges and stages evidence in a new copy with RAG_Selected_Files and RAG_Evidence | No automatic approved input mapping or validated DCF calculation engine; complex workbook features should be checked after copying |
 
 ## Active source modules
 
@@ -193,14 +193,18 @@ All Python modules listed below are shipped as part of V3, including optional pa
 | Module | Role |
 | --- | --- |
 | `rag_v3/__init__.py` | Public package interface and exports |
-| `rag_v3/pipeline.py`, `store.py`, `sources.py` | Orchestration, persistence and source selection/fingerprint helpers |
-| `rag_v3/documents.py`, `layout.py`, `amounts.py`, `periods.py`, `narrative.py` | Parsing, layout/financial normalization and narrative evidence |
+| `rag_v3/pipeline.py`, `store.py` | Orchestration, persistence and cache revision helpers |
+| `rag_v3/documents.py`, `layout.py`, `amounts.py`, `periods.py` | Document parsing, rendering, metadata, transcript facts and financial normalization |
 | `rag_v3/selective.py`, `regions.py`, `native_charts.py`, `static_recovery.py`, `windows_ocr.ps1` | Default selective routing, native chart recovery, OCR, visual retry/fallback |
-| `rag_v3/enrich.py`, `semantic.py`, `vision.py`, `unit_review.py` | Shared/optional exhaustive enrichment, original page vision and unit review |
+| `rag_v3/enrich.py`, `semantic.py`, `vision.py` | Shared/optional exhaustive enrichment, original page vision and unit review |
 | `rag_v3/search.py`, `vector_index.py` | Local client, chunk/embedding construction, Chroma persistence and SQLite exact search |
 | `rag_v3/query.py`, `query_plan.py`, `retrieval.py`, `reader.py` | Natural-language orchestration, planning, multi-shot retrieval and cited reading |
-| `rag_v3/lookup.py`, `comparison.py`, `statement_query.py`, `checks.py` | Structured financial lookup, peer ranks, statement recovery and consistency checks |
-| `rag_v3/excel.py`, `template.py` | Financial export and valuation workbook evidence bridge |
+| `rag_v3/lookup.py`, `comparison.py`, `layout_recovery.py` | Structured financial lookup, peer ranks, source-backed ratios and statement/layout recovery |
+| `rag_v3/excel.py` | Financial export, consistency checks and valuation workbook evidence bridge |
+| `rag_v3/research_evidence.py`, `metric_recovery.py` | Cited research passages, targeted metric and visual recovery |
+| `rag_v3/document_validation.py`, `document_manager.py` | Registry-free document identity validation, review and lifecycle management |
+
+Small helpers are grouped with their functional owners rather than shipped as individual modules. Existing imports from the consolidated module names are compatibility aliases in `rag_v3/__init__.py`; prefer the owning modules above for new code. Native and selective cache revisions are retained for the verified relocation baseline, and a future implementation edit invalidates those compatibility fingerprints.
 
 The fictional offline example is `demo.py`; optional live model testing is `check_ollama_v3.py`. Automated regression modules are grouped in `test/`; run them from the repository root with `python -m unittest discover -s test -t . -v`. The notebook and package must run from the same checkout/environment; restarting the kernel after source upgrades prevents stale imported functions.
 

@@ -55,7 +55,7 @@ class RecoveryTests(unittest.TestCase):
         folder.mkdir()
         (folder / "Alpha Bank Investor Presentation Q3 FY26.csv").write_text(
             ",Quarter ended,Nine months ended\nMetric,31.12.2025,31.12.2025\n,% ,%\nNIM,3.99,3.88\n")
-        ingest("ALPHA",folder=folder,db=self.db)
+        ingest("ALPHA",folder=folder,db=self.db, validate_identity=False)
         # Simulate old parser records while retaining the original layout blob.
         with closing(sqlite3.connect(self.db)) as con, con:
             page_id,raw = con.execute("SELECT id,facts FROM pages").fetchone()
@@ -77,7 +77,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(con.execute("SELECT facts FROM pages WHERE id=?",(page_id,)).fetchone()[0],saved)
         # Incremental ingestion must not discard existing evidence simply
         # because the query-time parser gained new capabilities.
-        self.assertEqual(ingest("ALPHA",folder=folder,db=self.db)[0][1],"cached")
+        self.assertEqual(ingest("ALPHA",folder=folder,db=self.db, validate_identity=False)[0][1],"cached")
         with closing(sqlite3.connect(self.db)) as con:
             self.assertEqual(con.execute("SELECT version FROM files").fetchone()[0],legacy_version)
             self.assertEqual(con.execute("SELECT facts FROM pages WHERE id=?",(page_id,)).fetchone()[0],saved)
@@ -112,7 +112,7 @@ class RecoveryTests(unittest.TestCase):
         (folder / "Alpha Bank Presentation Q2 FY26.csv").write_text("Metric,Q2 FY26\nNIM (%),3.77\n")
         quote = "For Q3 FY26, net interest margin equalled 3.99%."
         (folder / "Alpha Bank Transcript Q3 FY26.txt").write_text(quote)
-        ingest("ALPHA",folder=folder,db=self.db)
+        ingest("ALPHA",folder=folder,db=self.db, validate_identity=False)
         question = "Compare NIM for ALPHA Q2-Q3 FY26"
         docs = list(pages("ALPHA",db=self.db))
         target = next(p for p in docs if quote in p["body"])
@@ -135,7 +135,7 @@ class RecoveryTests(unittest.TestCase):
         folder.mkdir()
         path = folder / "Beta Industries Report FY26.txt"
         path.write_text("Original source document for a mocked two-page selection.")
-        ingest("BETA",folder=folder,db=self.db)
+        ingest("BETA",folder=folder,db=self.db, validate_identity=False)
         plan = plan_question("Revenue for BETA FY26",db=self.db)
         first = next(pages("BETA",db=self.db))
         first["body"] = "Revenue highlights are on the next page."

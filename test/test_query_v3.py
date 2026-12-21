@@ -30,7 +30,7 @@ class QueryRegression(unittest.TestCase):
                 f"Metric,Q1 FY26,Q2 FY26\nNIM (%),{nim}\nGross NPA (%),{npa}\nROE (%),12,13\nROA (%),1,2")
             (folder/f"{name} Earnings Call Q2 FY26.txt").write_text(
                 f"{name} management explained growth in digital deposits and operating costs.")
-            ingest(company,folder=folder,db=self.db)
+            ingest(company,folder=folder,db=self.db, validate_identity=False)
 
     def test_full_name_and_file_selection(self):
         plan = plan_question("What is the NIM for Alpha Bank in Q1 FY26?",db=self.db)

@@ -98,6 +98,15 @@ def resolve_question(question, history, *, db, model, llm=True, api=None, contex
     simple = simple_followup(question,history,registry,db)
     if simple:
         return simple, ""
+    named=explicit_companies(question,registry)
+    previous=next((m.get("standalone","") for m in reversed(history)
+                   if m.get("role")=="assistant" and m.get("status")=="complete" and m.get("standalone")),"")
+    old_named=explicit_companies(previous,registry)
+    # A clearly independent question about a new named company does not
+    # require an additional generation call merely to resolve its pronouns.
+    prior_ref=re.search(r"\b(?:previous|same|above|these|those|them|earlier|instead|also|discussed|former|latter|compare|compared|versus|vs|against|other companies|other banks)\b|^\s*(?:and|what about|how about)\b",question,re.I)
+    if named and not named&old_named and len(question.split())>=6 and not prior_ref:
+        return question,""
     if llm:
         try:
             budget = max(0,min(24000,int(context*2.5)-5000-len(question.encode("utf-8"))))

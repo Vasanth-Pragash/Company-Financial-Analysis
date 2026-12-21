@@ -45,7 +45,7 @@ class SemanticTests(unittest.TestCase):
 
     def run_pipeline(self):
         return run_ingest("CUB", strategy="exhaustive", folder=self.folder, files=self.source, db=self.db,
-                          vision="off", embed_model=None, workers=2, retries=0, strict=True)
+                          vision="off", embed_model=None, workers=2, retries=0, strict=True, validate_identity=False)
 
     def fake_api(self):
         api = Mock()
@@ -100,7 +100,7 @@ class SemanticTests(unittest.TestCase):
         api.chat.side_effect = None
         api.embed.side_effect = lambda **kw: {"embeddings": [[1., 2.] for _ in kw["input"]]}
         report = run_ingest("CUB", strategy="exhaustive", folder=self.folder, files=self.source, db=self.db,
-                            vision="all", embed_model=None, strict=True)
+                            vision="all", embed_model=None, strict=True, validate_identity=False)
         self.assertEqual(report["semantic_pages"], 2)
         for call in api.chat.call_args_list:
             self.assertTrue(call.kwargs["messages"][1]["images"][0].startswith(b"\x89PNG"))
@@ -173,7 +173,7 @@ class SemanticTests(unittest.TestCase):
         api.chat.side_effect = answer
         report = run_ingest("CUB", strategy="exhaustive", folder=self.folder, files=self.source, db=self.db,
                             vision="all", embed_model=None, retries=0, workers=1,
-                            page_numbers=[1], strict=True)
+                            page_numbers=[1], strict=True, validate_identity=False)
         self.assertEqual(report["semantic_pages"], 1)
         self.assertEqual(report["model_calls"], 4)
         self.assertGreater(heights[0], heights[2])
@@ -194,7 +194,7 @@ class SemanticTests(unittest.TestCase):
         api.chat.side_effect = lambda **kw: (empty if "p. 4;" in kw["messages"][1]["content"]
                                              else {"done_reason": "length"})
         report = run_ingest("CUB", strategy="exhaustive", folder=self.folder, files="four.pdf", db=self.db,
-                            vision="off", embed_model=None, retries=0, workers=1)
+                            vision="off", embed_model=None, retries=0, workers=1, validate_identity=False)
         self.assertEqual((report["semantic_pages"], report["semantic_failures"]), (1, 3))
         self.assertEqual([p["semantic_status"] for p in pages("CUB", files="four.pdf", db=self.db)],
                          ["failed", "failed", "failed", "complete"])
@@ -208,7 +208,7 @@ class SemanticTests(unittest.TestCase):
         calls = api.chat.call_count
         result = run_ingest("CUB", strategy="exhaustive", folder=self.folder, files=self.source, db=self.db,
                             vision="off", embed_model=None, context=16000,
-                            reuse_completed=True)
+                            reuse_completed=True, validate_identity=False)
         self.assertEqual(result["semantic_cached"], 2)
         self.assertEqual(api.chat.call_count, calls)
 

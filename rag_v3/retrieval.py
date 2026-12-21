@@ -10,7 +10,8 @@ import numpy as np
 from .comparison import actual_period, rule_for
 from .lookup import ALIASES, metric_name
 from .layout import statement_title
-from .query_plan import file_type, query_periods, period_sort
+from .query_plan import file_type, query_periods, period_sort, document_periods
+from .query_plan import facet_kind
 from .search import chunk_groups, search_text, tokens, client, vectors, model_revision
 from .vector_index import open_index
 
@@ -22,6 +23,8 @@ class RetrievalTask:
     metric: str = ""
     period: str = ""
     unit_kind: str = "auto"
+    purpose: str = "value"
+    facet: str = ""
 
 
 def tasks_for(plan, missing=None):
@@ -39,10 +42,27 @@ def tasks_for(plan, missing=None):
                 elif plan.statements:
                     for s in plan.statements:
                         tasks.append(RetrievalTask(company, s.replace("_", " ") + " " + p, "", p))
-        if plan.narrative or not plan.metrics and not plan.statements:
+        if plan.narrative and plan.metrics:
+            # Numeric retrieval favours tables. Driver research instead needs
+            # contemporary commentary for each company, metric and period.
+            # A single broad peer question can otherwise surface old reports.
+            for metric in plan.metrics:
+                terms = " ".join((metric, *ALIASES.get(metric, ())))
+                for p in plan.periods or [""]:
+                    question = (f"{terms} {p}: management commentary explaining changes, "
+                                "business drivers, reasons, operating factors, costs, pricing, mix, volume and one-off items. "
+                                f"Research objective: {plan.question}. Additional research angles: {'; '.join(plan.sub_questions)}")
+                    tasks.append(RetrievalTask(company,question,period=p,purpose="narrative"))
+        if plan.research_facets:
+            # One independent search per user question, with planner synonyms
+            # folded into that search instead of duplicating every model angle.
+            for facet in plan.research_facets:
+                for p in query_periods(facet.question) or plan.periods or [""]:
+                    tasks.append(RetrievalTask(company,facet.query,period=p,purpose="narrative",facet=facet.question))
+        elif not plan.metrics and (plan.narrative or not plan.statements):
             # Preserve the original analysis question even if model-generated
             # subquestions focus too narrowly on retrieving metric values.
-            tasks.extend(RetrievalTask(company, q) for q in dict.fromkeys([plan.question,*plan.sub_questions]))
+            tasks.extend(RetrievalTask(company, q,purpose="narrative") for q in dict.fromkeys([plan.question,*plan.sub_questions]))
     return list(dict.fromkeys(tasks))
 
 
@@ -58,6 +78,7 @@ class Retriever:
         self.reranker = reranker
         self.by_company = defaultdict(list)
         self.counters, self.lengths, self.facts, self.file_periods, self.records = {}, {}, {}, {}, {}
+        self.query_vectors, self.vector_presence = {}, {}
         self._index = self._api = None
         self.vector_status = "keyword/direct evidence"
         self.selections = []
@@ -69,10 +90,17 @@ class Retriever:
             self.counters[pid], self.lengths[pid] = counts, sum(counts.values())
             self.facts[pid] = json.loads(page["facts"])
             key = (page["company"], page["source"])
-            self.file_periods.setdefault(key, query_periods(page["source"]))
+            self.file_periods.setdefault(key, document_periods(page))
+        self.latest_by_company = defaultdict(int)
+        for (company,_),periods in self.file_periods.items():
+            self.latest_by_company[company] = max(self.latest_by_company[company],max(map(period_sort,periods),default=0))
 
     def lexical(self, task, docs):
         words = set(tokens(task.question)) - set("the a are is in for of and to what how from give me reported find verify exact metric scope period".split())
+        if task.facet:
+            # Company names in every indexed filename do not distinguish pages.
+            words -= set(tokens(" ".join(self.plan.company_aliases.get(task.company,[task.company]))))
+            words -= set("company business research which any their they makes most money see".split())
         ids = [p["page_id"] for p in docs]
         lengths = np.array([self.lengths[i] for i in ids])
         avg = max(1, lengths.mean())
@@ -84,6 +112,23 @@ class Retriever:
         return scores
 
     def direct(self, task, page):
+        if task.facet:
+            # Rank source *types of evidence* rather than counting ubiquitous
+            # words like revenue or valuation in unrelated accounting notes.
+            kind=facet_kind(task.facet)
+            head=re.sub(r"\s+"," ",page["heading"]+" "+page["body"][:4500]).lower()
+            if kind=="business_mix":
+                table=bool(re.search(r"\b(?:consolidated business performance|revenue\s*(?:break[ -]*up|breakdown|mix|by business|by segment|by geography)|segment (?:revenue|results|information)|business[ -]wise (?:revenue|sales|performance))\b",head))
+                if table:
+                    actual={f["label"] for f in self.facts[page["page_id"]] if f.get("status")=="parsed" and f.get("base") is not None}
+                    return 30+min(15,len(actual)*2)
+            elif kind=="risk":
+                if re.search(r"\b(?:key risks|risk factors|risk management|principal risks|material risks|risk description|risk mitigation|risk and mitigation)\b",head):
+                    return 30
+                if re.search(r"\b(?:fair value hierarchy|valuation techniques|accounting policies|estimation uncertainties)\b",head):
+                    return -8
+            elif kind=="drivers" and re.search(r"\b(?:business highlights|strategic priorit\w*|growth drivers|key business developments|performance highlights|growth strategy|business outlook)\b",head):
+                return 22
         if not task.metric:
             # Statement retrieval must prefer a real primary statement, not
             # a mention of 'balance sheet' in management commentary.
@@ -111,9 +156,20 @@ class Retriever:
         if task.period:
             if task.period in periods: score += 18
             elif any(p[-4:] == task.period[-4:] for p in periods): score += 3
-        if self.plan.document_types and file_type(page["source"]) in self.plan.document_types:
+        if task.purpose=="narrative":
+            kind = file_type(page)
+            if task.facet:
+                # Prefer contemporary disclosures but don't exclude older
+                # evidence or documents without recognisable period filenames.
+                if not task.period and not re.search(r"\b(?:historical|history|since|over time|long term)\b",task.question,re.I) and periods:
+                    age = max(0,self.latest_by_company[task.company]-max(map(period_sort,periods)))
+                    score += 24/(1+age/6)
+                score += 5 if kind in {"annual report","presentation","transcript"} else 0
+            elif kind=="transcript":
+                score += 12
+        if self.plan.document_types and file_type(page) in self.plan.document_types:
             score += 10
-        elif task.period.startswith("Q") and file_type(page["source"]) in {"presentation", "results"}:
+        elif task.period.startswith("Q") and file_type(page) in {"presentation", "results"}:
             score += 5
         if self.plan.latest and periods:
             score += max(period_sort(p) for p in periods)/1000
@@ -134,6 +190,12 @@ class Retriever:
         for page, score in zip(docs, signal+metadata):
             file_scores[page["source"]] = max(file_scores[page["source"]], float(score))
         names = sorted(file_scores, key=lambda name: (-file_scores[name], name))[:self.top_files]
+        if task.purpose=="narrative" and task.period and not self.plan.files and not self.plan.page_numbers:
+            # Prefer filings from the requested period for explanations of
+            # changes. Comparative numeric lookup keeps its broader search.
+            contemporary = [name for name in file_scores if task.period in self.file_periods[(task.company,name)]]
+            if contemporary:
+                names = sorted(contemporary,key=lambda name:(-file_scores[name],name))[:self.top_files]
         if self.plan.files:
             names = list(file_scores)
         if self.plan.latest:
@@ -152,7 +214,7 @@ class Retriever:
             fallback = False
         else:
             semantic = self.semantic(task, pool) if self.mode in {"auto","hybrid"} else {}
-            scores = np.array([signal[i]+metadata[i]*.25 for i in indexes])
+            scores = np.array([signal[i]+metadata[i]*(.5 if task.facet else .25) for i in indexes])
             # Rank fusion uses independent sources of evidence, not a comparison
             # between cosine similarities and unscaled BM25 numbers.
             fused = np.zeros(len(pool))
@@ -170,7 +232,7 @@ class Retriever:
             fallback = not chosen or (not any(signal[i] > 0 for i in indexes) and not semantic)
             if fallback:
                 best = names[:1]
-                chosen = [p for p in pool if p["source"] in best]
+                chosen = (ranked[:self.top_k] or pool[:self.top_k]) if task.facet else [p for p in pool if p["source"] in best]
         self.selections.append(dict(task=task, files=[(n,round(file_scores[n],2)) for n in names],
                                     pages=chosen, fallback=fallback))
         return chosen
@@ -201,20 +263,41 @@ class Retriever:
             for group in chunk_groups(missing):
                 self.records[group[0].page_id] = group
             records = [r for p in pool for r in self.records.get(p["page_id"], [])]
-            present = self._index.present(records)
+            unchecked = [r for r in records if r.id not in self.vector_presence]
+            if unchecked:
+                present = self._index.present(unchecked)
+                self.vector_presence.update({r.id:r.id in present for r in unchecked})
+            present = {r.id for r in records if self.vector_presence[r.id]}
             if len(present) != len(records) and self.mode == "hybrid":
                 raise LookupError("Missing or stale vectors in selected files; run embed() or use auto.")
             valid = [r for r in records if r.id in present]
             if not valid:
                 self.vector_status = "keyword/direct; no current vectors for selected files"
                 return {}
-            query = vectors(["search_query: " + task.question], self.embed_model, self._api)[0]
+            if task.question not in self.query_vectors:
+                self.query_vectors[task.question] = vectors(["search_query: " + task.question], self.embed_model, self._api)[0]
+            query = self.query_vectors[task.question]
             self.vector_status = "hybrid" if len(valid)==len(records) else "partial hybrid (remaining pages keyword/direct)"
             return self._index.scores(valid,query,self.top_k)
         except Exception as error:
             if self.mode == "hybrid": raise
             self.vector_status = f"keyword/direct; vector search failed ({type(error).__name__})"
             return {}
+
+    def prepare_queries(self,tasks):
+        """Embed independent queries in bounded batches once per research job."""
+        if self._index is None:
+            return
+        questions = list(dict.fromkeys(task.question for task in tasks if task.question not in self.query_vectors))
+        for start in range(0,len(questions),16):
+            group = questions[start:start+16]
+            try:
+                values = vectors(["search_query: "+q for q in group],self.embed_model,self._api)
+                self.query_vectors.update(zip(group,values))
+            except Exception as error:
+                # A malformed/oversized query must not prevent the remaining
+                # individually retrieved tasks from using their own embeddings.
+                self.progress(f"Batched query embeddings unavailable ({type(error).__name__}); deferring to per-task retrieval.")
 
 
 def local_reranker(model_name):

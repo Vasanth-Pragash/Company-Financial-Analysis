@@ -65,7 +65,7 @@ class SelectiveTests(unittest.TestCase):
         self.api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
 
     def test_batch_single_model_retry_resume_and_evidence(self):
-        ingest("TEST", folder=self.folder, db=self.db)
+        ingest("TEST", folder=self.folder, db=self.db, validate_identity=False)
         responses = [
             {"message": {"content": "Alpha | 60 | % | FY2022 | actual\nUnique partial evidence\nunfinished"},
              "done_reason": "length", "eval_count": 2048, "prompt_eval_count": 1800},
@@ -110,7 +110,7 @@ class SelectiveTests(unittest.TestCase):
     @patch("rag_v3.pipeline.client")
     def test_offline_native_only_and_targeted_refresh(self, client):
         v = run_ingest("TEST", folder=self.folder, db=self.db, files=self.files[0],
-                       semantic=False, vision="off", embed_model=None)
+                       semantic=False, vision="off", embed_model=None, validate_identity=False)
         self.assertEqual(v["model_calls"], 0)
         client.assert_not_called()
         self.assertEqual(v["native_pages"], 2)
@@ -118,7 +118,7 @@ class SelectiveTests(unittest.TestCase):
         self.api.chat.return_value = {"message": {"content": json.dumps(payload())}}
         v = run_ingest("TEST", folder=self.folder, db=self.db, files=self.files[0],
                        page_numbers=[1], vision_models=["primary"], embed_model=None,
-                       refresh_enrichment=True)
+                       refresh_enrichment=True, validate_identity=False)
         self.assertEqual(v["model_calls"], 1)
         self.assertEqual(v["updated"], 0)
         self.assertEqual(len(list(pages("TEST", db=self.db))), 2)
@@ -129,7 +129,7 @@ class SelectiveTests(unittest.TestCase):
             for _ in range(20):
                 report.insert_pdf(sample, from_page=0, to_page=0)
             report.save(many)
-        ingest("TEST", folder=self.folder, db=self.db, files=many.name)
+        ingest("TEST", folder=self.folder, db=self.db, files=many.name, validate_identity=False)
         self.api.chat.return_value = {"message": {"content": json.dumps(payload())}, "done_reason": "stop"}
         result = enrich_batch([("TEST", many.name)], self.db, self.api, ["primary"], vision="auto")
         self.assertEqual(result["planned_visual_regions"], 20)
@@ -201,7 +201,7 @@ class SelectiveTests(unittest.TestCase):
             report.new_page(width=500, height=300).insert_image(fitz.Rect(0, 0, 500, 300), stream=image)
             report.save(raster)
         names = [raster.name, self.files[0]]
-        ingest("TEST", folder=self.folder, db=self.db, files=names)
+        ingest("TEST", folder=self.folder, db=self.db, files=names, validate_identity=False)
         first = {"message": {"content": "Alpha | 60 | % | FY2022 | actual\nunfinished"},
                  "done_reason": "length", "eval_count": 2048, "prompt_eval_count": 1700}
         self.api.chat.side_effect = [first, first, {"message": {"content": json.dumps(payload())}, "done_reason": "stop"}]
@@ -233,7 +233,7 @@ class SelectiveTests(unittest.TestCase):
 
     @patch("rag_v3.static_recovery.windows_ocr", return_value="Offline recovery 12345")
     def test_confirmed_service_outage_recovers_remaining_pages(self, ocr):
-        ingest("TEST", folder=self.folder, db=self.db)
+        ingest("TEST", folder=self.folder, db=self.db, validate_identity=False)
         self.api.chat.side_effect = ConnectionError("Ollama offline")
         self.api.list.side_effect = ConnectionError("Ollama offline")
         result = enrich_batch([("TEST", name) for name in self.files], self.db, self.api,
@@ -319,7 +319,7 @@ class SelectiveTests(unittest.TestCase):
     def test_bad_associations_remain_in_raw_sql_but_not_search(self):
         import sqlite3
         from contextlib import closing
-        ingest("TEST",folder=self.folder,db=self.db,files=self.files[0])
+        ingest("TEST",folder=self.folder,db=self.db,files=self.files[0], validate_identity=False)
         bad=("Alpha | 25 | % | \nBeta | 60 | % | \nGamma | 15 | % | \n"
              "Alpha | INR 60 | million | \nBeta | INR 25 | million | \nGamma | INR 15 | million | ")
         self.api.chat.return_value={"message":{"content":bad},"done_reason":"stop"}
@@ -380,7 +380,7 @@ class SelectiveTests(unittest.TestCase):
         with fitz.open(source) as original, fitz.open() as selected:
             selected.insert_pdf(original, from_page=3, to_page=3)
             selected.save(sample)
-        ingest("TEST",folder=self.folder,db=self.db,files=sample.name)
+        ingest("TEST",folder=self.folder,db=self.db,files=sample.name, validate_identity=False)
         result = enrich_batch([("TEST",sample.name)],self.db,self.api,["primary"],vision="auto")
         self.assertEqual(result["native_chart_pages"],1)
         self.assertEqual(result["model_calls"],0)

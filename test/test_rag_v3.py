@@ -1,8 +1,10 @@
 # Copyright (c) 2026 Vasanth Pragash
 """Run from the project folder with python -m unittest -v test.test_rag_v3."""
+import hashlib
 import tempfile
 import unittest
 from decimal import Decimal
+from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,6 +20,56 @@ from rag_v3.store import ROOT, pages
 
 REPORT = "KYB 2024-2025 Annual Report.pdf"
 DECK = "KVB Investor Presentation Q2 FY 26.pdf"
+
+
+class ModuleConsolidation(unittest.TestCase):
+    def test_previous_module_imports_resolve_to_the_owning_module(self):
+        owners = {
+            "cached_layout": "layout_recovery",
+            "statement_query": "layout_recovery",
+            "calculated_metrics": "comparison",
+            "checks": "excel",
+            "template": "excel",
+            "sources": "documents",
+            "narrative": "documents",
+            "research_intent": "query_plan",
+            "driver_evidence": "research_evidence",
+            "query_visual_recovery": "metric_recovery",
+            "table_validation": "static_recovery",
+            "unit_review": "vision",
+        }
+        for previous, owner in owners.items():
+            with self.subTest(previous=previous):
+                self.assertIs(import_module(f"rag_v3.{previous}"),
+                              import_module(f"rag_v3.{owner}"))
+
+    def test_relocated_cache_components_preserve_previous_fingerprints(self):
+        from rag_v3.store import source_revision
+
+        # The old native and selective keys must be identical after pure
+        # relocation, otherwise every unchanged report would be reprocessed.
+        previous = {
+            "documents": "ee963516b220f520ffb671674fa4429122f7d31933a9b650bb896ae817045d34",
+            "sources": "8595a46f5fa4652df2f0ce2ec0c12e0f63cffa9f741887a6c51e87635b5f896a",
+            "narrative": "310beec96ca14546042eb39e881221b30560e88099303c4c3a631dab8fdd511f",
+            "unit_review": "14ab1c47ac5153307ff8d8220e328d98d90722e4ab1297cd2b3e99654ea3f25a",
+            "static_recovery": "559e94924dbc3b40c377edb696679c63c045a1c196bb584418376f29ca4a5de8",
+            "table_validation": "445af4925e4527593c196696e03cda19ff9c70d5a593c4284769e01bd239d12c",
+            "selective": "9c5f1eb6521e0aa3e300b48c826a9cb08185017d6cac6c6a4e46fe4908179d28",
+        }
+        for component, fingerprint in previous.items():
+            with self.subTest(component=component):
+                self.assertEqual(source_revision(component), fingerprint)
+
+    def test_future_implementation_change_invalidates_relocation_compatibility(self):
+        from rag_v3.selective import document_routing_compatible
+        from rag_v3.store import source_revision
+
+        changed = b"changed implementation"
+        with patch("rag_v3.store.Path.read_bytes", return_value=changed):
+            self.assertEqual(source_revision("table_validation"),
+                             hashlib.sha256(changed).hexdigest())
+            self.assertFalse(document_routing_compatible())
 
 
 class Parsing(unittest.TestCase):
@@ -99,14 +151,14 @@ class LocalIndex(unittest.TestCase):
         self.db = self.folder / "test.sqlite"
         self.path = self.folder / "sample.csv"
         self.path.write_text("Metric,FY25,FY24\nMargin (%),4.6,4.2\n=SUM(A1),2,3")
-        ingest("TEST", folder=self.folder, db=self.db)
+        ingest("TEST", folder=self.folder, db=self.db, validate_identity=False)
 
     def test_cache_and_changes(self):
-        self.assertEqual(ingest("TEST", folder=self.folder, db=self.db)[0][1], "cached")
+        self.assertEqual(ingest("TEST", folder=self.folder, db=self.db, validate_identity=False)[0][1], "cached")
         self.path.write_text("Metric,FY25,FY24\nMargin (%),7.2,4.2")
         with self.assertRaises(ValueError):
             lookup("TEST", metrics="Margin", db=self.db)
-        ingest("TEST", folder=self.folder, db=self.db)
+        ingest("TEST", folder=self.folder, db=self.db, validate_identity=False)
         self.assertEqual(lookup("TEST", metrics="Margin", db=self.db).base.iloc[0], Decimal(".072"))
         with self.assertRaises(LookupError):
             list(pages("TEST", files="bad.csv", db=self.db))
@@ -143,7 +195,7 @@ class LocalIndex(unittest.TestCase):
         peer = self.folder / "peer"
         peer.mkdir()
         (peer / "sample.csv").write_text("Metric,FY25\nOther company revenue,91")
-        ingest("PEER", folder=peer, db=self.db)
+        ingest("PEER", folder=peer, db=self.db, validate_identity=False)
         self.assertEqual(embed(["TEST", "PEER"], db=self.db), 2)
         self.assertTrue(chroma_path(self.db).is_dir())
         docs = list(pages("TEST", db=self.db))
@@ -154,7 +206,7 @@ class LocalIndex(unittest.TestCase):
         # A replaced source must never retrieve the old Chroma revision, even
         # if SQLite reuses its numerical page ID or the old chunks still exist.
         self.path.write_text("Metric,FY25,FY24\nMargin (%),7.2,4.6")
-        ingest("TEST", files=self.path.name, folder=self.folder, db=self.db)
+        ingest("TEST", files=self.path.name, folder=self.folder, db=self.db, validate_identity=False)
         docs = list(pages("TEST", db=self.db))
         self.assertFalse(indexed(docs, self.db, "nomic-embed-text"))
         with self.assertRaises(LookupError):
@@ -209,7 +261,7 @@ class LocalIndex(unittest.TestCase):
         api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
         sample = self.folder / "long.txt"
         sample.write_text("\n".join(f"Financial observation number {i}." for i in range(150)))
-        ingest("TEST", folder=self.folder, files=sample.name, db=self.db)
+        ingest("TEST", folder=self.folder, files=sample.name, db=self.db, validate_identity=False)
         embed("TEST", files=sample.name, db=self.db)
         initial = inspect_embedding_chunks("TEST", files=sample.name, db=self.db)
         self.assertGreater(len(initial), 1)
@@ -254,7 +306,7 @@ class LocalIndex(unittest.TestCase):
         self.assertEqual(embed("TEST", db=self.db), 0)
         self.assertEqual(ask("Margin", "TEST", mode="hybrid", db=self.db), "Test response")
         (self.folder / "extra.txt").write_text("a b " * 8000 + "FINAL_MARKER")
-        ingest("TEST", folder=self.folder, db=self.db)
+        ingest("TEST", folder=self.folder, db=self.db, validate_identity=False)
         selection = dict(company="TEST", files=["sample.csv", "extra.txt"], mode="full", db=self.db)
         with self.assertRaises(ValueError):
             ask("Margin", overflow="raise", **selection)
