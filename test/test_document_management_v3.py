@@ -83,6 +83,48 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(next(pages('ALPHABETA',db=self.db))['source'],a.name)
         self.assertIn('exclude',[x['action'] for x in document_history(good['id'],db=self.db)])
 
+    def test_exclusion_filters_retrieval_and_reuses_cached_embeddings_on_restore(self):
+        from rag_v3 import inspect_retrieval
+        from rag_v3.search import indexed
+        target=self.write('Annual Report FY2025.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        sibling=self.write('Annual Report FY2024.txt','Alpha Beta Limited\nAnnual Report FY2024\nRevenue 10')
+        self.ingest()
+        all_pages=list(pages('ALPHABETA',db=self.db))
+        records=flat(chunk_groups(all_pages))
+        for backend in ('chroma','sqlite'):
+            with open_index(self.db,'test-model',backend,create=True) as index:
+                index.put(records,np.tile([[1.,0.]],(len(records),1)).astype(np.float32))
+        doc=next(d for d in list_documents(db=self.db) if d['source']==target.name)
+        exclude_document(doc['id'],db=self.db)
+        self.assertEqual(self.ingest(),[(sibling.name,'cached')])
+        active=list(pages('ALPHABETA',db=self.db))
+        self.assertEqual([p['source'] for p in active],[sibling.name])
+        with self.assertRaises(LookupError):
+            list(pages('ALPHABETA',files=target.name,db=self.db))
+        result=inspect_retrieval('Explain revenue for Alpha Beta Limited',company='ALPHABETA',
+                                 db=self.db,llm=False,progress=lambda *_:None)
+        self.assertEqual({p['source'] for selection in result['selections'] for p in selection['pages']},{sibling.name})
+        for backend in ('chroma','sqlite'):
+            with open_index(self.db,'test-model',backend) as index:
+                # Only current active chunk IDs reach the vector search.
+                scores=index.scores(flat(chunk_groups(active)),np.array([1.,0.],dtype=np.float32),10)
+                self.assertEqual(set(scores),{p['page_id'] for p in active})
+                self.assertEqual(index.present(records),{r.id for r in records})
+        self.assertEqual(restore_document(doc['id'],db=self.db)['status'],'verified')
+        restored=list(pages('ALPHABETA',db=self.db))
+        self.assertEqual({p['page_id'] for p in restored},{p['page_id'] for p in all_pages})
+        for backend in ('chroma','sqlite'):
+            self.assertTrue(indexed(restored,self.db,'test-model',backend))
+
+    def test_restore_does_not_expose_changed_or_wrong_issuer(self):
+        target=self.write('A.txt','Alpha Beta Limited\nAnnual Report FY2025\nRevenue 20')
+        self.ingest()
+        doc=list_documents(db=self.db)[0]
+        exclude_document(doc['id'],db=self.db)
+        target.write_text('Gamma Delta Limited\nAnnual Report FY2025\nRevenue 99',encoding='utf8')
+        self.assertEqual(restore_document(doc['id'],db=self.db)['status'],'conflict')
+        self.assertFalse(list_documents(db=self.db)[0]['indexed'])
+
     def test_resaved_text_duplicate_needs_review(self):
         content='Alpha Beta Limited\nAnnual Report FY2025\n'+('Operations discussed in the annual report. '*50)
         self.write('A.txt',content)
@@ -389,6 +431,31 @@ class DocumentWebTests(unittest.IsolatedAsyncioTestCase):
         response=await self.http.post('/api/documents/reingest',json=selection,headers=self.headers)
         self.assertEqual(response.status,200,await response.text())
         self.assertTrue((await response.json())['result']['indexed'])
+
+    async def test_include_exclude_from_gui_for_indexed_legacy_file(self):
+        folder=self.root/'ALPHABETA_documents'
+        ingest('ALPHABETA',folder=folder,db=self.db,validation_ocr=False)
+        with closing(connect(self.db)) as con,con:
+            con.execute('DELETE FROM document_events')
+            con.execute('DELETE FROM document_reviews')
+        doc=list_documents(db=self.db)[0]
+        selection={'legacy_file_id':doc['legacy_file_id'],'expected_path':doc['path'],'expected_digest':doc['digest']}
+        forbidden=await self.http.post('/api/documents/exclude',json=selection)
+        self.assertEqual(forbidden.status,403)
+        bad=await self.http.post('/api/documents/exclude',json={**selection,'expected_digest':'stale'},headers=self.headers)
+        self.assertEqual(bad.status,400)
+        self.assertTrue(list_documents(db=self.db)[0]['indexed'])
+        response=await self.http.post('/api/documents/exclude',json=selection,headers=self.headers)
+        self.assertEqual(response.status,200,await response.text())
+        excluded=(await (await self.http.get('/api/documents')).json())['documents'][0]
+        self.assertEqual((excluded['status'],excluded['indexed'],excluded['pages']),('excluded',False,1))
+        restore={'id':excluded['id'],'expected_path':excluded['path'],'expected_digest':excluded['digest']}
+        bad=await self.http.post('/api/documents/restore',json={**restore,'expected_path':'wrong'},headers=self.headers)
+        self.assertEqual(bad.status,400)
+        response=await self.http.post('/api/documents/restore',json=restore,headers=self.headers)
+        self.assertEqual(response.status,200,await response.text())
+        included=(await (await self.http.get('/api/documents')).json())['documents'][0]
+        self.assertEqual((included['indexed'],included['pages']),(True,1))
 
 
 if __name__=='__main__':

@@ -253,6 +253,8 @@ class QueryPlan:
     company_aliases: dict = field(default_factory=dict)
     research_facets: list[ResearchFacet] = field(default_factory=list)
     context_metrics: list[str] = field(default_factory=list)
+    read_all: bool = False
+    inspect_images: bool = False
 
 
 def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=None,
@@ -322,6 +324,20 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
                      doc_types, explicit_files or None, as_list(pages) or ([int(location[1])] if location else None),
                      bool(re.search(r"\b(latest|most recent|newest|current)\b", question, re.I)) and not dates,
                      comparison, narrative, notes=notes,context_metrics=context_metrics)
+    # Exhaustive reading is expensive; use it for requests about a whole source,
+    # not ordinary questions about a full fiscal year or a financial metric.
+    plan.read_all = bool(re.search(
+        r"\b(?:entire|whole|full|complete)\s+(?:(?:latest|annual|investor|earnings|financial)\s+)*"
+        r"(?:report|presentation|document|filing|file|transcript|call|source)s?\b"
+        r"|\b(?:all|every)\s+(?:source\s+)?pages?\b|\b(?:from start to finish|in its entirety)\b", question, re.I))
+    # A request to plot verified financial data is not an instruction to render
+    # source images. Inspect an original image when explicitly requested, or
+    # when the user asks about a visual on a specific source page.
+    visual = r"(?:images?|charts?|graphs?|diagrams?|figures?|scans?|visuals?)"
+    plan.inspect_images = bool(re.search(rf"\b(?:original|source|embedded|scanned)\s+{visual}\b|\bas (?:an? )?{visual}\b",question,re.I)
+        or plan.page_numbers and re.search(rf"\b{visual}\b",question,re.I))
+    if plan.read_all or plan.inspect_images:
+        plan.narrative = True
     # Local decomposition supplements deterministic constraints; it cannot erase requested metrics or dates.
     if llm and (plan.narrative or not plan.metrics and not plan.statements or not detected or inferred_banks):
         try:

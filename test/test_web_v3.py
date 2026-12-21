@@ -35,7 +35,7 @@ class WebStorageTests(unittest.TestCase):
                     defaults={"vision_model":"local-vision","model":"local-text"},answer=answer)
             self.assertEqual(answer.call_args.args,(question,))
             options = answer.call_args.kwargs
-            self.assertEqual(options["mode"],"auto")
+            self.assertNotIn("mode",options)
             self.assertEqual(options["model"],"local-text")
             self.assertEqual(options["fallback_vision_model"],"local-vision")
             self.assertEqual(store.message(message_id)["status"],"complete")
@@ -139,6 +139,9 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Changes detected',page)
         self.assertIn('Re-ingest file',script)
         self.assertIn('Delete data & embeddings',script)
+        self.assertIn('Exclude from all queries',script)
+        self.assertIn('Include in all queries',script)
+        self.assertIn('<option value="excluded">Excluded</option>',page)
         self.assertIn('document-row-change',script)
         chat = await (await self.client.post("/api/chats")).json()
         first = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26")

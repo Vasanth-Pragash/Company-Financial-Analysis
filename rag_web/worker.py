@@ -30,9 +30,13 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
     settings = {**DEFAULT_SETTINGS, **(defaults or {}), **job["payload"].get("settings",{})}
     # Previously queued questions can contain a manual mode selection. Web
     # questions always use automatic planning, including after a server restart.
-    settings["mode"] = "auto"
+    settings.pop("mode",None)
     vision_model = settings.pop("vision_model",None)
-    progress = lambda text: store.progress(message_id, text)
+    def progress(text):
+        # Keep the actual execution trace in the server console; the browser
+        # only needs the latest status and the completed answer's audit.
+        LOG.info("Query %s | %s", message_id, text)
+        store.progress(message_id, text)
     standalone = question
     export = None
     started=perf_counter()

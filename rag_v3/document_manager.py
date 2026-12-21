@@ -442,11 +442,20 @@ def document_history(document_id, *, db=DATABASE):
         return [dict(r) for r in con.execute('SELECT action,details,created FROM document_events WHERE document_id=? ORDER BY id DESC',(document_id,))]
 
 
-def exclude_document(document_id, *, db=DATABASE):
+def exclude_document(document_id=None, *, db=DATABASE, legacy_file_id=None, expected_path=None, expected_digest=None):
+    """Disable retrieval without removing the selected file's cached evidence."""
     with closing(connect(db)) as con, con:
-        row=get_document(con,document_id)
+        row=selected_document(con,document_id,legacy_file_id=legacy_file_id,
+                              expected_path=expected_path,expected_digest=expected_digest)
+        if row['id'] is None:
+            # Legacy indexed files need a review record to persist the exclusion.
+            row=save_review(con,row['path'],row['digest'],row['expected_company'],row['source'],row['fiscal_end'],
+                            {'status':'trusted','issues':[]},action='legacy_exclude')
+        document_id=row['id']
         if row['status']=='deleted':
             raise ValueError('Deleted documents must be restored and revalidated first.')
+        if row['status']=='excluded':
+            return {'status':'excluded'}
         con.execute("UPDATE document_reviews SET status='excluded',updated=? WHERE id=?",(now(),document_id))
         event(con,document_id,'exclude',{'previous_status':row['status']})
     return {'status':'excluded'}
@@ -489,8 +498,8 @@ def reingest_document(document_id=None, *, db=DATABASE, legacy_file_id=None, exp
 
     Use the normal pipeline (including its model preflight and duplicate
     controls). Identical vector revisions can be reused; changed evidence is
-    embedded again. Explicit re-ingestion is the only GUI action that can
-    reactivate a deleted or excluded source.
+    embedded again. Explicit re-ingestion can reactivate a deleted or excluded
+    source; unchanged excluded files can also be restored without re-ingestion.
     """
     from .pipeline import run_ingest
     with closing(connect(db)) as con:
@@ -535,10 +544,11 @@ def reingest_document(document_id=None, *, db=DATABASE, legacy_file_id=None, exp
     raise RuntimeError('Ingestion did not record a review for the selected file.')
 
 
-def restore_document(document_id, *, db=DATABASE):
+def restore_document(document_id=None, *, db=DATABASE, legacy_file_id=None, expected_path=None, expected_digest=None):
     """Restore an unchanged reviewed edition; revalidate changed/deleted originals."""
     with closing(connect(db)) as con:
-        row=get_document(con,document_id)
+        row=selected_document(con,document_id,legacy_file_id=legacy_file_id,
+                              expected_path=expected_path,expected_digest=expected_digest)
         if row['status'] not in BLOCKED:
             raise ValueError('Only an excluded or deleted document can be restored.')
         path=Path(row['path'])

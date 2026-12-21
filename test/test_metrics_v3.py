@@ -30,7 +30,9 @@ class MetricRegression(unittest.TestCase):
             ingest(company,folder=folder,db=self.db, validate_identity=False)
 
     def query(self, question, **kwargs):
-        return answer_question(question,db=self.db,llm=False,show_retrieval=False,mode="data",**kwargs)
+        frames = []
+        answer_question(question,db=self.db,llm=False,show_retrieval=False,on_data=frames.append,**kwargs)
+        return frames[-1]
 
     def test_discover_custom_metric_no_implicit_preference(self):
         frame = self.query("Rank ALPHA and BETA by scrap rate Q2 FY26")
@@ -87,7 +89,7 @@ class MetricRegression(unittest.TestCase):
     def test_driver_uses_resolved_values_and_separates_audit(self, planner, retrieve, reader):
         planner.return_value.chat.return_value = {"message":{"content":'{"companies":["ALPHA"],"sub_questions":["manufacturing process commentary"]}'}}
         def local_retrieval(*args, **kwargs):
-            kwargs["mode"] = "search"
+            kwargs["llm"] = False
             return actual_retrieval(*args, **kwargs)
         retrieve.side_effect = local_retrieval
         reader.side_effect = lambda q,docs,**opts: "No specific cause was reported. " + reference(docs[0])

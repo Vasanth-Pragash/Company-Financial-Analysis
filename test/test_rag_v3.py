@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from openpyxl import load_workbook
 
-from rag_v3 import answer_question, ask, embed, export_excel, ingest, lookup
+from rag_v3 import answer_question, ask, embed, export_excel, ingest, inspect_retrieval, lookup
 from rag_v3.amounts import number, units
 from rag_v3.checks import checks
 from rag_v3.layout import extract, grid_rows
@@ -182,13 +182,16 @@ class LocalIndex(unittest.TestCase):
         self.assertEqual(after.chunk_text.tolist(), before.chunk_text.tolist())
         self.assertEqual(set(after.text_origin), {"stored document"})
 
+    @patch("rag_v3.retrieval.client")
     @patch("rag_v3.search.client")
-    def test_chroma_revision_and_company_scope(self, factory):
+    def test_chroma_revision_and_company_scope(self, factory, retrieval):
         from rag_v3 import inspect_embedding_chunks
-        from rag_v3.search import indexed, search
+        from rag_v3.search import indexed
         from rag_v3.vector_index import chroma_path
 
         api = factory.return_value
+        retrieval.return_value = api
+        api.chat.return_value = {"message":{"content":"{}"}}
         api.list.return_value = {"models": [{"model": "nomic-embed-text", "digest": "revision-a"}]}
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
@@ -200,7 +203,9 @@ class LocalIndex(unittest.TestCase):
         self.assertTrue(chroma_path(self.db).is_dir())
         docs = list(pages("TEST", db=self.db))
         self.assertTrue(indexed(docs, self.db, "nomic-embed-text"))
-        self.assertEqual([p["company"] for p in search("margin", docs, db=self.db, hybrid=True)], ["TEST"])
+        shot = inspect_retrieval("margin", "TEST", db=self.db)
+        self.assertEqual({p["company"] for s in shot["selections"] for p in s["pages"]}, {"TEST"})
+        self.assertEqual(shot["retrieval_mode"],"hybrid")
         old = inspect_embedding_chunks("TEST", db=self.db)
 
         # A replaced source must never retrieve the old Chroma revision, even
@@ -209,8 +214,9 @@ class LocalIndex(unittest.TestCase):
         ingest("TEST", files=self.path.name, folder=self.folder, db=self.db, validate_identity=False)
         docs = list(pages("TEST", db=self.db))
         self.assertFalse(indexed(docs, self.db, "nomic-embed-text"))
-        with self.assertRaises(LookupError):
-            search("margin", docs, db=self.db, hybrid=True)
+        shot = inspect_retrieval("margin", "TEST", db=self.db)
+        self.assertIn("no current vectors",shot["retrieval_mode"])
+        self.assertIn("7.2",shot["selections"][0]["pages"][0]["body"])
         self.assertEqual(embed("TEST", db=self.db), 1)
         current = inspect_embedding_chunks("TEST", db=self.db)
         self.assertTrue(set(current.chunk_id).isdisjoint(old.chunk_id))
@@ -224,12 +230,15 @@ class LocalIndex(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "model revision differs"):
             embed("TEST", db=self.db)
 
+    @patch("rag_v3.retrieval.client")
     @patch("rag_v3.search.client")
-    def test_sqlite_exact_backend_and_legacy_cache(self, factory):
+    def test_sqlite_exact_backend_and_legacy_cache(self, factory, retrieval):
         from rag_v3 import inspect_embedding_chunks
-        from rag_v3.search import search, indexed
+        from rag_v3.search import indexed
         from rag_v3.store import connect
         api = factory.return_value
+        retrieval.return_value = api
+        api.chat.return_value = {"message":{"content":"{}"}}
         api.list.return_value = {"models": [{"model": "nomic-embed-text", "digest": "test-digest"}]}
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
@@ -244,7 +253,9 @@ class LocalIndex(unittest.TestCase):
         self.assertEqual(embed("TEST", db=self.db, backend="sqlite"), 1)
         self.assertEqual(embed("TEST", db=self.db, backend="sqlite"), 0)
         self.assertEqual(set(inspect_embedding_chunks("TEST", db=self.db, backend="sqlite").vector_status), {"stored"})
-        self.assertEqual(len(search("margin", docs, db=self.db, hybrid=True, backend="sqlite")), 1)
+        shot = inspect_retrieval("margin", "TEST", db=self.db,vector_backend="sqlite")
+        self.assertEqual(len(shot["selections"][0]["pages"]),1)
+        self.assertEqual(shot["retrieval_mode"],"hybrid")
         # The default Chroma index is separate; exact vectors do not count as Chroma coverage.
         self.assertFalse(indexed(docs, self.db, "nomic-embed-text", "chroma"))
 
@@ -293,25 +304,32 @@ class LocalIndex(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             export_excel(path, company="TEST", metrics=["Margin"], db=self.db)
 
+    @patch("rag_v3.retrieval.client")
     @patch("rag_v3.reader.client")
     @patch("rag_v3.search.client")
-    def test_full_and_hybrid(self, search_api, reader_api):
+    def test_full_and_hybrid(self, search_api, reader_api, retrieval_api):
         api = reader_api.return_value
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
-        api.chat.return_value = {"message": {"content": "Test response"}}
+        api.chat.return_value = {"message": {"content": "Test response [TEST | sample.csv | CSV] [TEST | extra.txt | text]"}}
+        retrieval_api.return_value = search_api.return_value
+        search_api.return_value.chat.return_value = {"message":{"content":"{}"}}
         search_api.return_value.list.return_value = {"models": [{"model": "nomic-embed-text:latest", "digest": "test-digest"}]}
         search_api.return_value.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         search_api.return_value.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
         self.assertEqual(embed("TEST", db=self.db), 1)
         self.assertEqual(embed("TEST", db=self.db), 0)
-        self.assertEqual(ask("Margin", "TEST", mode="hybrid", db=self.db), "Test response")
+        shot = inspect_retrieval("Summarize financial performance", "TEST", db=self.db)
+        self.assertEqual(shot["retrieval_mode"],"hybrid")
+        self.assertIs(ask,answer_question)
         (self.folder / "extra.txt").write_text("a b " * 8000 + "FINAL_MARKER")
         ingest("TEST", folder=self.folder, db=self.db, validate_identity=False)
-        selection = dict(company="TEST", files=["sample.csv", "extra.txt"], mode="full", db=self.db)
+        selection = dict(company="TEST", files=["sample.csv", "extra.txt"], db=self.db,top_k=1)
+        question = "Summarize both entire files from start to finish."
         with self.assertRaises(ValueError):
-            ask("Margin", overflow="raise", **selection)
+            ask(question, overflow="raise", **selection)
         api.reset_mock()
-        ask("Margin", **selection)
+        answer = ask(question, **selection)
+        self.assertIn("Test response",answer)
         calls = "\n".join(c.kwargs["messages"][1]["content"] for c in api.chat.call_args_list)
         self.assertIn("FINAL_MARKER", calls)
         self.assertIn("sample.csv", calls)
@@ -320,21 +338,23 @@ class LocalIndex(unittest.TestCase):
 @unittest.skipUnless((ROOT / "KVB_documents" / REPORT).exists(), "Local report required")
 class ReportTests(unittest.TestCase):
     @patch("rag_v3.search.client")
+    @patch("rag_v3.retrieval.client")
     @patch("rag_v3.reader.client")
     @patch("rag_v3.pipeline.client")
-    def test_isolated_pipeline(self, pipeline, reader, search):
+    def test_isolated_pipeline(self, pipeline, reader, retrieval, search):
         # Use the real document, parsers, database and Excel writer. Only the
         # model responses are simulated in this offline regression test.
         from check_ollama_v3 import test_query, test_units, test_vision
         api = pipeline.return_value
-        reader.return_value = search.return_value = api
+        reader.return_value = retrieval.return_value = search.return_value = api
         names = ["qwen3:14b", "nomic-embed-text:latest", "qwen3-vl:8b", "gemma4:12b"]
         api.list.return_value = {"models": [{"model": m} for m in names]}
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
         api.embed.side_effect = lambda **kw: {"embeddings": [[1., 0.] for _ in kw["input"]]}
         api.chat.side_effect = [
             {"message": {"content": '{"choice": 1}'}},
-            {"message": {"content": "Revenue was 78 million"}},
+            {"message": {"content": '{"companies":["DEMO"]}'}},
+            {"message": {"content": "Revenue was 78 million [DEMO | test.txt | text]"}},
             RuntimeError("Test the vision fallback"),
             {"message": {"content": "Balance Sheet 31.03.2025 Capital 161 02 49 Schedule 1"}},
         ]
@@ -368,12 +388,15 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(book["Inputs"]["D4"].value, 1610249000)
             self.assertEqual(book["Checks"]["G13"].value, "Review")
 
+    @patch("rag_v3.search.client")
     @patch("rag_v3.reader.client")
-    def test_vision(self, factory):
+    def test_vision(self, factory, planner):
         api = factory.return_value
         api.show.return_value = {}
-        api.chat.return_value = {"message": {"content": "Test response"}}
-        ask("Capital", mode="vision", files=REPORT, pages=199)
+        api.list.return_value = {"models":[{"model":"qwen3-vl:8b"}]}
+        api.chat.return_value = {"message": {"content": f"Test response [KVB | {REPORT} | p. 199]"}}
+        planner.return_value.chat.return_value = {"message":{"content":"{}"}}
+        ask("Inspect the original image on page 199", files=REPORT, pages=199)
         payload = api.chat.call_args.kwargs["messages"][1]
         self.assertTrue(payload["images"][0].startswith(b"\x89PNG"))
         self.assertIn("p. 199", payload["content"])

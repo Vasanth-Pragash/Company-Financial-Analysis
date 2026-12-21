@@ -69,7 +69,9 @@ class RecoveryTests(unittest.TestCase):
                 item.update(period="Q3 FY2026",unit="unknown",base=None,multiplier=None,status="unknown unit")
             saved = json.dumps(legacy)
             con.execute("UPDATE pages SET facts=? WHERE id=?",(saved,page_id))
-        frame = answer_question("NIM for ALPHA Q3 FY26 and 9M FY26",db=self.db,mode="data",llm=False,show_retrieval=False)
+        frames = []
+        answer_question("NIM for ALPHA Q3 FY26 and 9M FY26",db=self.db,llm=False,show_retrieval=False,on_data=frames.append)
+        frame = frames[-1]
         self.assertEqual(dict(zip(frame.period,frame.base)),{"Q3 FY2026":Decimal(".0399"),"9M FY2026":Decimal(".0388")})
         self.assertTrue(frame.status.str.contains("layout recovered").all())
         self.assertEqual(build_charts(frame),[]) # Not one quarterly trend.

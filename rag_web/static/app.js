@@ -473,8 +473,15 @@ function docInput(label,value,type="text"){
 }
 function documentActions(d){
   const actions=el("div","document-detail-actions"), selection=documentSelection(d);
-  const reingest=el("button","primary","Re-ingest file");reingest.type="button";
-  reingest.onclick=()=>{if(confirm(`Re-ingest ${d.source}? This will revalidate and rebuild the selected file. Stop any running notebook ingestion first.`))runDocumentAction("reingest",selection,d.source);};
+  const excluded=d.status==="excluded";
+  if(d.indexed||excluded){
+    const toggle=el("button",excluded?"primary":"secondary",excluded?"Include in all queries":"Exclude from all queries");
+    toggle.type="button";
+    toggle.onclick=()=>runDocumentAction(excluded?"restore":"exclude",selection,d.source);
+    actions.append(toggle);
+  }
+  const reingest=el("button",excluded?"secondary":"primary",excluded?"Re-ingest & include":"Re-ingest file");reingest.type="button";
+  reingest.onclick=()=>{if(confirm(`${excluded?"Re-ingest and include":"Re-ingest"} ${d.source}? This will revalidate and rebuild the selected file. Stop any running notebook ingestion first.`))runDocumentAction("reingest",selection,d.source);};
   actions.append(reingest);
   if(d.status!=="deleted"||d.cleanup_pending){
     const remove=el("button","secondary danger-text",d.status==="deleted"?"Retry deletion":"Delete data & embeddings");remove.type="button";
@@ -531,7 +538,8 @@ async function refreshDocuments(){
 }
 async function runDocumentAction(action,data,source){
   if(docsState.busy)return;documentBusy(true);
-  documentStatus(action==="reingest"?`Re-ingesting ${source}… this may take several minutes.`:action==="delete"?`Deleting indexed data for ${source}…`:"Saving metadata…");
+  const pending={reingest:`Re-ingesting ${source}… this may take several minutes.`,delete:`Deleting indexed data for ${source}…`,exclude:"Excluding file from all queries…",restore:"Checking file for inclusion…",approve:"Saving metadata…"};
+  documentStatus(pending[action]);
   try{
     const result=(await api("/api/documents/"+action,"POST",data)).result;
     await refreshDocuments();await loadInfo();
@@ -540,6 +548,11 @@ async function runDocumentAction(action,data,source){
       documentStatus(result.indexed&&result.summary?.files?`Re-ingestion completed for ${source}.${failures?` ${failures} page(s) require review.`:""}`: `File is not available to queries: ${(result.issues||[]).join("; ")||docLabels[result.status]||result.status}.`);
     }else if(action==="delete"){
       documentStatus(result.pending?"Indexed data deleted; some embedding cleanup remains pending.":"Indexed data and embeddings deleted. Original file retained.");
+    }else if(action==="exclude"){
+      documentStatus("File excluded from all queries. Indexed data and embeddings retained.");
+    }else if(action==="restore"){
+      const current=docsState.rows.find(d=>d.path===docsState.selected);
+      documentStatus(current?.indexed?"File included in all queries.":reviewDocStates.has(current?.status)?"File remains unavailable; review its validation status.":"File not yet indexed. Re-ingest to include it in queries.");
     }else documentStatus("Metadata confirmed. Re-ingest the file to update its index.");
     if(state.chat)openChat(state.chat.id);
   }catch(error){

@@ -292,11 +292,13 @@ async def document_action(request):
                 return web.json_response({'audit':result,'applied':applied})
             if action=='cleanup':
                 return web.json_response(await asyncio.to_thread(documents.cleanup_document_vectors,db=db))
-            if action in {'reingest','delete'}:
+            if action in {'reingest','delete','exclude','restore'}:
                 # The file reference comes from the server's listing. The path
                 # and digest are comparisons only, never filesystem arguments.
                 selection={key:data[key] for key in ('legacy_file_id','expected_path','expected_digest') if key in data}
-                operation=documents.reingest_document if action=='reingest' else documents.delete_document
+                operations={'reingest':documents.reingest_document,'delete':documents.delete_document,
+                            'exclude':documents.exclude_document,'restore':documents.restore_document}
+                operation=operations[action]
                 options=document_ingestion_options(request.app[DEFAULTS]) if action=='reingest' else {}
                 task=asyncio.create_task(asyncio.to_thread(operation,data.get('id'),db=db,**selection,**options))
                 try:
@@ -310,8 +312,7 @@ async def document_action(request):
             doc_id=data.get('id')
             if type(doc_id) is not int or doc_id<1:
                 raise ValueError('Select a validated document first.')
-            operations={'exclude':documents.exclude_document,
-                        'restore':documents.restore_document,'approve':documents.approve_document,
+            operations={'approve':documents.approve_document,
                         'history':documents.document_history}
             if action not in operations:
                 raise ValueError('Unknown document operation.')

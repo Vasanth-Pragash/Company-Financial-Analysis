@@ -69,7 +69,7 @@ class OpenResearchTests(unittest.TestCase):
                     f"### 2. Business mix\nMachinery leads revenue; no evidence of product-level profit. {citation}\n"
                     f"### 3. Valuation risks\nInput costs and customer concentration are material risks. {citation}")
         reader.side_effect = response
-        with patch("rag_v3.query.retrieval_run", side_effect=lambda *a, **kw: retrieval_run(*a, **dict(kw, mode="search"))):
+        with patch("rag_v3.query.retrieval_run", side_effect=lambda *a, **kw: retrieval_run(*a, **dict(kw, llm=False))):
             text = answer_question(self.question, db=self.db, show_retrieval=False)
         self.assertIn("Better utilisation could lift margins", text)
         self.assertIn("no evidence of product-level profit", text)
@@ -106,7 +106,7 @@ class OpenResearchTests(unittest.TestCase):
             return (f"### 1. Alpha drivers\nAutomation may increase efficiency. {citation}\n"
                     f"### 2. Revenue mix\nMachinery leads disclosed sales. {citation}")
         reader.side_effect = response
-        with patch("rag_v3.query.retrieval_run", side_effect=lambda *a, **kw: retrieval_run(*a, **dict(kw, mode="search"))):
+        with patch("rag_v3.query.retrieval_run", side_effect=lambda *a, **kw: retrieval_run(*a, **dict(kw, llm=False))):
             text = answer_question(self.question, db=self.db, show_retrieval=False)
         self.assertEqual(reader.call_count, 2)
         self.assertIn("Automation may increase efficiency", text)
@@ -130,7 +130,7 @@ class OpenResearchTests(unittest.TestCase):
 @unittest.skipUnless(DATABASE.exists() and (ROOT/"AUROPHARMA_documents").exists(),"Local Aurobindo index required")
 class ActualAurobindoResearch(unittest.TestCase):
     def test_actual_question_offline(self):
-        result = inspect_retrieval(QUESTION, db=DATABASE, llm=False, mode="search",
+        result = inspect_retrieval(QUESTION, db=DATABASE, llm=False,
                                    top_k=8, progress=lambda *_:None)
         self.assertEqual(result["plan"].metrics, [])
         self.assertEqual(len(result["selections"]), 3)

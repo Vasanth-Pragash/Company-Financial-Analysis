@@ -368,7 +368,7 @@ def output_value(result, unit):
     return f"{result.value:.4f}x", "multiple"
 
 
-def calculation_result(plan, docs, *, db, model, context, progress, on_data=None, mode="auto",
+def calculation_result(plan, docs, *, db, model, context, progress, on_data=None,
                        on_audit=None, api=None, fallback=False):
     """Return a calculated answer, a clarification, or None for a reported-only request."""
     model = model or "qwen3:14b"
@@ -481,4 +481,4 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
         on_data(frame)
     if on_audit is not None:
         on_audit("### Calculation recipe and source mapping\n" + "\n".join(lines))
-    return frame if mode == "data" else "\n".join(lines)
+    return "\n".join(lines)

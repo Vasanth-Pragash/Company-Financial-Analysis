@@ -79,7 +79,7 @@ project `.venv` interpreter is equivalent. Ask naturally: the chat automatically
 uses structured data, calculations, targeted source research or evidence recovery
 according to the question. Start Ollama for model-assisted planning, narrative
 research and semantic retrieval. Verified structured lookups may need no model
-generation. The Python API retains explicit modes for diagnostics and testing.
+generation. The notebook and web chat use the same automatic query pipeline.
 
 - Start, reopen, search, rename or delete conversations. Complete messages are
   recorded in `web_data/conversations.sqlite`, separate from the financial index.
@@ -237,31 +237,26 @@ answer_question("Compare NIM, ROE, ROA and gross NPA across all indexed banks fo
 answer_question("What is the latest balance sheet for Aurobindo Pharma?")
 answer_question("Explain the change in KVB's loan growth and margin from FY24 to FY26")
 
-# Explicitly request structured results only; no model planning or generation.
-frame = answer_question(
+# Capture the numerical table from the same answer, without Ollama.
+frames = []
+answer_question(
     "Compare NIM and ROE of KVB, CUB and ICICI Bank in Q1-Q2 FY26",
-    mode="data", llm=False,
+    llm=False, on_data=frames.append,
 )
+frame = frames[-1]
 
 # Inspect independent retrieval tasks, selected sources and pages offline.
 audit = inspect_retrieval(
     "Compare NIM and ROE of KVB and CUB in Q1-Q2 FY26",
-    mode="search", llm=False,
+    llm=False,
 )
 ```
 
 The planner resolves the indexed company catalog, metric aliases, fiscal ranges, document types and exact-page requests. If no company is identifiable, it can infer the indexed bank universe for banking metrics or search the broader indexed corpus, with scope notes. Unknown or unavailable data is not fabricated.
 
-| Query mode | Behavior |
-| --- | --- |
-| `auto` (default) | Use structured extraction or deterministic comparison when sufficient; otherwise reconcile missing metric cells with focused retrieval, original source text and optional local generation. Current vectors are used where available, with keyword/direct-evidence fallback. |
-| `data` | Structured table or comparison DataFrame only; deterministic source recovery is allowed, missing or unresolved values are exposed. |
-| `search` | BM25, metadata and direct source evidence, without query embeddings. |
-| `hybrid` | Hybrid keyword/metadata/direct and vector retrieval; requires matching current vectors for the selected pages. |
-| `full` | Read selected full indexed document pages, subject to context batching. |
-| `vision` | Read original selected PDF/PowerPoint pages with a suitable visual model. |
+The query engine chooses the evidence automatically: structured facts first, then targeted retrieval, calculation or source recovery as needed. Ask to read the entire report or inspect an original image on a particular page when that is the intended task. The former `mode` argument and duplicate direct-reader pipeline have been removed; use `on_data` for reconciled numerical tables and `lookup()` for raw indexed rows. `ask` is an alias of `answer_question`.
 
-`llm=False` disables model-based question planning and answer generation for `answer_question()`/`inspect_retrieval()`. Select `mode="search"` as well to avoid embedding-model calls. In `mode="data"`, the engine does not invoke Ollama. `top_files=10` and `top_k=8` are **per retrieval task**, not a limit across the entire question; the structured comparison path is not restricted by these retrieval budgets. The notebook's `context=16384` is the query-model context setting. `show_retrieval=False` suppresses progress messages. Optional `rerank_model` accepts a locally cached sentence-transformers cross-encoder if separately installed; the code falls back to rank fusion if unavailable.
+`llm=False` disables Ollama planning, generation and query embedding calls; deterministic evidence recovery remains available. `top_files=10` and `top_k=8` are **per retrieval task**, not a limit across the entire question; structured comparison is not restricted by these budgets. The notebook's `context=16384` is the query-model context setting. `on_audit=print` shows the actual query's evidence, fallback and timing details; `inspect_retrieval()` is useful for inspecting selected pages without generating an answer. Optional `rerank_model` uses a separately installed, locally cached sentence-transformers cross-encoder.
 
 Peer comparisons use `Decimal` values and rank each metric/period independently. NPA percentages are distinct from NPA amounts; flow/quarter/annual figures, currencies and scopes must be comparable. Missing, conflicting and review-only values are not ranked, while incomplete peer groups and unconfirmed scope produce provisional ranks. Source citations use physical PDF page positions (which may differ from printed page numbers), slide or sheet locations. Do not interpret a valid citation label as independent verification of every generated claim.
 
@@ -326,7 +321,7 @@ After an unchanged source corpus receives query-code updates, restart the notebo
 
 Query V3 now reparses relevant cached native table layouts in memory when legacy cells have missing units, ambiguous periods or lack adjustment metadata. No existing index, source document, or embedding is overwritten. This handles stacked date/unit headings, quarterly versus cumulative nine-month/full-year values, and printed footnote qualifiers. Normal incremental ingestion recognizes the immediately previous compatible native-layout revision when the original layouts are complete and other revisions and source identity are unchanged. Unknown revisions, changed source files or `force=True` still trigger native rebuilding.
 
-For each remaining metric gap, the query retrieves pages independently, scans the original indexed text of the highest-ranked full document by default, and checks likely original PDF tables using word coordinates and explicit grid borders. In auto mode it can ask the local text model for source quotations, then group unresolved image requests by original page. The first supported installed vision model is selected automatically. Image-located cells must be independently verified against original PDF text or measured row/column coordinates. Only verified metric, period, unit, scope and value associations enter the reconciled numerical table and chart; unverifiable readings remain audit-only. The model does not impute missing reported data. Full-file text-model reading is an opt-in because it may be substantially slower.
+For each remaining metric gap, the query retrieves pages independently, scans the original indexed text of the highest-ranked full document by default, and checks likely original PDF tables using word coordinates and explicit grid borders. It can ask the local text model for source quotations, then group unresolved image requests by original page. The first supported installed vision model is selected automatically. Image-located cells must be independently verified against original PDF text or measured row/column coordinates. Only verified metric, period, unit, scope and value associations enter the reconciled numerical table and chart; unverifiable readings remain audit-only. The model does not impute missing reported data. Full-file text-model reading is an opt-in because it may be substantially slower.
 
 ```python
 answer_question("Compare NIM for KVB Q1-Q4 FY26", fallback_full_files=2,
@@ -431,7 +426,7 @@ For a shared drop folder, create `Incoming_documents` alongside the company fold
 
 ### GUI
 
-Restart `python query_web.py` and open **Manage documents** in the sidebar. Search or filter documents and select a file to **Re-ingest file** or **Delete data & embeddings**. Re-ingestion uses the selective ingestion pipeline for that exact file, including identity validation, extraction, enrichment and embedding of changed evidence; the GUI's no-LLM configuration uses native-only processing. The list and selected file highlight content-derived metadata corrections and validation changes. For flagged files only, expand **Correct metadata** to confirm the exact source edition. Saved chat answers citing excluded, deleted, revised or corrected documents show a source-review warning; regenerate research and previously exported workbooks. Historical files outside the app are not rewritten. Source scans, legacy audits and other maintenance operations remain available in Python.
+Restart `python query_web.py` and open **Manage documents** in the sidebar. Search or filter documents and select a file to **Exclude from all queries**, **Include in all queries**, **Re-ingest file** or **Delete data & embeddings**. Exclusion persists across chats, restarts and routine ingestion without deleting cached evidence. Inclusion restores an unchanged, eligible edition without re-ingestion; changed or conflicting sources must be validated before they become available. Explicit **Re-ingest & include** reactivates an excluded file only if validation succeeds. Re-ingestion uses the selective ingestion pipeline for that exact file, including identity validation, extraction, enrichment and embedding of changed evidence; the GUI's no-LLM configuration uses native-only processing. The list and selected file highlight content-derived metadata corrections and validation changes. For flagged files only, expand **Correct metadata** to confirm the exact source edition. Saved chat answers citing excluded, deleted, revised or corrected documents show a source-review warning; regenerate research and previously exported workbooks. Historical files outside the app are not rewritten. Source scans, legacy audits and other maintenance operations remain available in Python.
 
 Document operations are serialized with the GUI query worker. Stop a separate notebook ingestion or query process before destructive maintenance. Chroma is a derived store, so a failed physical deletion is recorded for retry from the selected file and does not allow stale vectors back into retrieval. Deleting indexed data keeps the original source and a tombstone, which blocks automatic re-import until an explicit re-ingestion or restoration. Logical deletion is not forensic disk erasure and does not promise immediate SQLite/HNSW disk-space compaction. Retain your own backups before applying a broad audit or deleting indexed evidence.
 

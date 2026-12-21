@@ -67,13 +67,13 @@ def tasks_for(plan, missing=None):
 
 
 class Retriever:
-    def __init__(self, docs, plan, *, db, mode="auto", top_files=10, top_k=8,
+    def __init__(self, docs, plan, *, db, llm=True, top_files=10, top_k=8,
                  embed_model="nomic-embed-text", vector_backend="chroma", progress=print,
                  reranker=None):
         if top_k < 1 or top_files < 1:
             raise ValueError("top_k and top_files must be positive.")
         self.docs, self.plan, self.db = docs, plan, db
-        self.mode, self.top_files, self.top_k = mode, top_files, top_k
+        self.llm, self.top_files, self.top_k = llm, top_files, top_k
         self.embed_model, self.backend, self.progress = embed_model, vector_backend, progress
         self.reranker = reranker
         self.by_company = defaultdict(list)
@@ -209,11 +209,11 @@ class Retriever:
                 names = [name for name in names if dated.get(name) == latest] or [name for name in dated if dated[name] == latest]
         indexes = [i for i,p in enumerate(docs) if p["source"] in names]
         pool = [docs[i] for i in indexes]
-        if self.mode in {"full", "vision"} or self.plan.page_numbers:
+        if (self.plan.read_all and task.purpose=="narrative") or self.plan.page_numbers:
             chosen = pool
             fallback = False
         else:
-            semantic = self.semantic(task, pool) if self.mode in {"auto","hybrid"} else {}
+            semantic = self.semantic(task, pool)
             scores = np.array([signal[i]+metadata[i]*(.5 if task.facet else .25) for i in indexes])
             # Rank fusion uses independent sources of evidence, not a comparison
             # between cosine similarities and unscaled BM25 numbers.
@@ -238,7 +238,7 @@ class Retriever:
         return chosen
 
     def __enter__(self):
-        if self.mode not in {"auto","hybrid"}:
+        if not self.llm or self.plan.page_numbers:
             return self
         try:
             self._api = client()
@@ -246,8 +246,8 @@ class Retriever:
             self._manager = open_index(self.db,self.embed_model,self.backend,model_digest=revision)
             self._index = self._manager.__enter__()
         except Exception as error:
-            if self.mode == "hybrid": raise
-            self.progress(f"Vector retrieval unavailable ({type(error).__name__}); using keyword/direct evidence.")
+            self.vector_status = f"keyword/direct; vector index unavailable ({type(error).__name__}: {error})"
+            self.progress(self.vector_status)
         return self
 
     def __exit__(self, *args):
@@ -268,8 +268,6 @@ class Retriever:
                 present = self._index.present(unchecked)
                 self.vector_presence.update({r.id:r.id in present for r in unchecked})
             present = {r.id for r in records if self.vector_presence[r.id]}
-            if len(present) != len(records) and self.mode == "hybrid":
-                raise LookupError("Missing or stale vectors in selected files; run embed() or use auto.")
             valid = [r for r in records if r.id in present]
             if not valid:
                 self.vector_status = "keyword/direct; no current vectors for selected files"
@@ -280,8 +278,8 @@ class Retriever:
             self.vector_status = "hybrid" if len(valid)==len(records) else "partial hybrid (remaining pages keyword/direct)"
             return self._index.scores(valid,query,self.top_k)
         except Exception as error:
-            if self.mode == "hybrid": raise
-            self.vector_status = f"keyword/direct; vector search failed ({type(error).__name__})"
+            self.vector_status = f"keyword/direct; vector search failed ({type(error).__name__}: {error})"
+            self.progress(self.vector_status)
             return {}
 
     def prepare_queries(self,tasks):

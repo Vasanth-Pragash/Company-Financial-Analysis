@@ -143,7 +143,7 @@ Neither a company argument nor a filename is mandatory in `answer_question()`. T
 
 ### 2. Prefer structured numerical answers
 
-`query.py` coordinates the modes: `auto`, `data`, `search`, `hybrid`, `full`, `vision`. In auto/data mode, `lookup.py` first resolves native facts with source provenance. `layout_recovery.py` handles statement selection and carefully bounded recovery of multi-page layouts. `comparison.py` assembles multi-company/metric/period tables.
+`query.py` coordinates one automatic pipeline for the notebook, API and web chat. `lookup.py` first resolves native facts with source provenance. `layout_recovery.py` handles statement selection and carefully bounded recovery of multi-page layouts. `comparison.py` assembles multi-company/metric/period tables. `on_data` exposes the same tables used for the final answer and charts.
 
 - Actual/historical evidence is the default; forecasts must not be mistaken for reported figures.
 - Financial amounts are normalized with decimal arithmetic and explicit unit multipliers. Model/OCR-only, ambiguous and contradictory values are kept visible as candidates, not silently normalized into trusted data.
@@ -152,7 +152,7 @@ Neither a company argument nor a filename is mandatory in `answer_question()`. T
 - Each metric and period is ranked independently with `Decimal`; higher NIM, ROE and ROA generally rank better, while lower gross/net NPA and relevant cost measures rank better. Ties receive competition ranks, not arbitrarily different positions. Unconfirmed scope or incomplete groups may lead to provisional rankings; incompatible, missing or conflicting values do not receive valid ranks. No arbitrary combined rank is inferred.
 - Special deterministic recovery can revisit unchanged original source pages for unambiguous dated NPA ratios and multi-page financial statements. Source hashes are checked; this does not modify stored extraction or invalidate existing vector revisions. It is not routine query-time model ingestion.
 
-Pure structured requests can run without Ollama, provided the evidence has been ingested. Ordinary `mode="data", llm=False` requests bypass model planning, query embedding and generation.
+Pure structured requests can run without Ollama, provided the evidence has been ingested. `llm=False` bypasses model planning, query embedding and generation.
 
 ### Derived financial analysis
 
@@ -161,7 +161,7 @@ An explicit calculation or decomposition (for example ROIC or DuPont) uses a sep
 - Select the requested or latest annual report for each company, and the requested accounting scope (consolidated by default). Use primary statement rows, including comparative columns, and recover native statement spreads where applicable.
 - Give the model a catalogue of row IDs, labels, periods, statement names and availability, not financial values to reproduce. Python resolves IDs to native cells, rejects missing/conflicting values, unknown IDs, incompatible scope/period/unit and duplicated inputs. Component sums may not omit identically labelled repeated rows.
 - Evaluate bounded arithmetic expressions with `Decimal` and an allowlisted expression tree; never run generated code. Show the formula, accounting conventions, printed input amounts and original source citations. Results are labelled calculated rather than reported, and are not saved as indexed facts.
-- Model-assisted accounting row selection and formulas still require analyst review; a structurally valid selection is not a guarantee of semantic correctness. The current path supports full fiscal years and annual primary statements, not arbitrary quarterly or market-data formulas, forecasts, or direct derived workbook exports. Calculated data frames may be returned with `mode="data", llm=True`; existing explicit two-input ratios remain available without a model.
+- Model-assisted accounting row selection and formulas still require analyst review; a structurally valid selection is not a guarantee of semantic correctness. The current path supports full fiscal years and annual primary statements, not arbitrary quarterly or market-data formulas, forecasts, or direct derived workbook exports. Calculated DataFrames are available through `on_data`; existing explicit two-input ratios remain available without a model.
 
 ### 3. Retrieve evidence independently for each task
 
@@ -169,11 +169,11 @@ When a question needs explanation, research or missing evidence, `retrieval.py` 
 
 For each task the engine selects a candidate pool using the company, relevant document metadata, periods, requested source filters and direct fact evidence. It ranks the pages using BM25 keyword relevance, direct financial evidence, document/date score and, when available, vector similarity. Rank fusion combines signals rather than adding incomparable raw BM25 and cosine scores. File ranking uses its strongest page signal. Explicit source/page overrides are respected. `top_files` and `top_k` apply to **each retrieval task**, not one global quota across the peers. Structured comparison is not capped by these page/file budgets.
 
-Current partial vector coverage can improve auto-mode matches while lexical retrieval still considers eligible pages. Explicit hybrid mode requires current matching vectors in the selected pool; auto mode falls back to keyword/direct evidence if vector retrieval is unavailable. Optional cross-encoder reranking uses a separately installed, locally cached sentence-transformers model; it is not required and is not downloaded automatically. When evidence is weak, focused full stored-document reading provides a fallback.
+Current partial vector coverage improves matches while lexical retrieval still considers eligible pages. If vectors are missing, stale or unavailable, the same retriever falls back to keyword/direct evidence and records the reason. Optional cross-encoder reranking uses a separately installed, locally cached sentence-transformers model; it is not required and is not downloaded automatically. When evidence is weak, focused full stored-document reading provides a fallback.
 
-`mode="search"` disables query embeddings. `mode="full"` reads the selected indexed document pages. `mode="vision"` explicitly renders original selected PDF/PowerPoint pages in memory for a suitable visual model. Ordinary retrieval uses persisted evidence. It does not regenerate visual embeddings or rerun extraction corpus-wide for every query.
+Explicit whole-document or original-image requests in the question expand the source reading or render original selected PDF/PowerPoint pages with an installed visual model. Ordinary retrieval uses persisted evidence. It does not regenerate visual embeddings or rerun extraction corpus-wide for every query.
 
-For unresolved structured metric cells, `metric_recovery.py` scan cached whole-file text and revisit a few likely original PDF tables using native word coordinates or real grid borders. If gaps remain, auto mode can group targeted original-page vision requests across metrics, by default up to three requests per question. Model-located cells must independently match original text or an unambiguous source row/header/column association before reconciliation. Incompatible or image-only unverified claims remain review-only. The interactive request budget does not cap ingestion coverage.
+For unresolved structured metric cells, `metric_recovery.py` scan cached whole-file text and revisit a few likely original PDF tables using native word coordinates or real grid borders. If gaps remain, the engine can group targeted original-page vision requests across metrics, by default up to three requests per question. Model-located cells must independently match original text or an unambiguous source row/header/column association before reconciliation. Incompatible or image-only unverified claims remain review-only. The interactive request budget does not cap ingestion coverage.
 
 ### 4. Read, answer and cite
 
@@ -181,7 +181,7 @@ For unresolved structured metric cells, `metric_recovery.py` scan cached whole-f
 
 Model outputs must use available evidence labels such as `[KVB | Annual report FY25.pdf | p. 42]` (illustrative filename/location). Missing or unknown citations trigger retry/withholding rather than accepting an untraceable generated answer. Source filenames and exact indexed locations are made available with the results. Citation validation checks which source labels exist, **not** whether every claim is entailed by them. Models can miss or misinterpret content, even with a valid citation.
 
-`inspect_retrieval()` exposes the plan, independent tasks, selected documents, page scores and vector/fallback status. With `llm=False, mode="search"` the retrieval audit can run without model calls. `ask()` remains as a compatibility wrapper for older explicit-company/file search and document reading APIs.
+`on_audit` records the actual answer's plan, recovery, source reading and timing; `inspect_retrieval()` uses the same retriever to inspect selected pages without generating an answer. With `llm=False` it runs without model calls. `ask()` is an alias of `answer_question()`.
 
 ## Financial checks and outputs
 
@@ -223,7 +223,7 @@ The fictional offline example is `demo.py`; optional live model testing is `chec
 | Requirement | Recommended configuration for the implemented application |
 | --- | --- |
 | Low GPU memory / local desktop | Single visual request at a time, one configured visual model, embeddings in a separate phase |
-| No Ollama | Disable model ingestion and embeddings; use `mode="data"` or `mode="search", llm=False` for querying |
+| No Ollama | Disable model ingestion and embeddings; use `llm=False` for querying |
 | Vector search | Default `chroma`; same model and backend at indexing and retrieval time |
 | Inspect accuracy | Review extraction and embedding inputs, inspect per-task retrieval, verify original page citations and run regression checks |
 | Investigate missing rows | Review period/scope/measurement, try relevant explicit source, targeted reread and re-embedding rather than forcing all files |

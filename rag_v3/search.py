@@ -1,14 +1,11 @@
 # Copyright (c) 2026 Vasanth Pragash
-"""Page search. Keyword search runs offline. Semantic search is opt-in."""
+"""Shared evidence text, embedding generation and vector-index inspection."""
 import json
 import re
-from collections import Counter
-from math import log
 from pathlib import Path
 
 import numpy as np
 
-from .lookup import ALIASES
 from .store import DATABASE, digest, pages
 from .vector_index import open_index, records_for_page
 
@@ -57,24 +54,6 @@ def evidence_rows(page):
         rows.append(f"{f['label']} | {f.get('period') or f.get('heading', '')} | {raw} | "
                     f"{f.get('unit', '')} | {f.get('kind', 'actual')} | {f.get('status', '')}")
     return list(dict.fromkeys(rows))
-
-
-def keyword_scores(question, docs):
-    # BM25 rewards rare terms without letting long pages dominate.
-    words = set(tokens(question)) - set("the a are is in for of and to what how from give me".split())
-    for key, synonyms in ALIASES.items():
-        if key in words and synonyms:
-            words.update(tokens(synonyms[0]))
-    counts = [Counter(tokens(search_text(p))) for p in docs]
-    lengths = [sum(c.values()) for c in counts]
-    avg = max(1, sum(lengths) / len(docs))
-    scores = np.zeros(len(docs))
-    for word in words:
-        frequencies = np.array([c[word] for c in counts])
-        hits = np.count_nonzero(frequencies)
-        weight = log((len(docs) + 1) / (hits + .5))
-        scores += weight * frequencies * 2.2 / (frequencies + 1.2 * (.25 + .75 * np.array(lengths) / avg))
-    return scores
 
 
 def vectors(texts, model, api):
@@ -159,7 +138,7 @@ def model_revision(api, model):
 
 
 def indexed(docs, db, model, backend="chroma"):
-    """An incomplete or stale vector index is not ready for explicit hybrid search."""
+    """Check whether all current source chunks have stored vectors."""
     records = flat(chunk_groups(docs))
     if not records:
         return False
@@ -237,29 +216,3 @@ def embed(company="KVB", *, files=None, db=DATABASE, model="nomic-embed-text", b
             if count % 100 < len(batch):
                 print(f"  {company} | {count} pages embedded ({backend})", flush=True)
     return count
-
-
-def search(question, docs, *, db=DATABASE, top_k=8, hybrid=False, model="nomic-embed-text",
-           backend="chroma"):
-    if top_k < 1:
-        raise ValueError("top_k must be positive.")
-    scores = keyword_scores(question, docs)
-    if hybrid:
-        records = flat(chunk_groups(docs))
-        api = client()
-        with open_index(db, model, backend, model_digest=model_revision(api, model)) as index:
-            present = index.present(records)
-            if len(present) != len(records):
-                raise LookupError(f"Missing or stale {backend} vectors. Run embed() for these files.")
-            query = vectors(["search_query: " + question], model, api)[0]
-            hits = index.scores(records, query, top_k)
-        semantic = np.array([hits.get(p["page_id"], -np.inf) for p in docs])
-        # Fuse ranks because cosine similarity and BM25 use different scales.
-        fused = np.zeros(len(docs))
-        for values in (scores, semantic):
-            order = np.argsort(-values, kind="stable")
-            valid = order[values[order] > 0]
-            fused[valid] += 1 / (60 + np.arange(len(valid)))
-        scores = fused
-    # Selected page objects are always read from the authoritative SQLite store.
-    return [docs[i] for i in np.argsort(-scores, kind="stable")[:top_k] if scores[i] > 0]

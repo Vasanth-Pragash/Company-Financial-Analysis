@@ -11,7 +11,7 @@ from rag_v3.store import DATABASE, ROOT, digest
 
 
 def keyword_retrieval(*args, **kwargs):
-    kwargs["mode"] = "search"
+    kwargs["llm"] = False
     return actual_retrieval(*args, **kwargs)
 
 

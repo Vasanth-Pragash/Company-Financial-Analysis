@@ -167,8 +167,10 @@ class RealReportTests(unittest.TestCase):
     def test_dupont_reconciles(self):
         plan = plan_question("Perform a DuPont analysis of Aurobindo and Sun Pharma using latest annual reports",
                              db=DATABASE, llm=False)
-        result = calculation_result(plan, self.docs, db=DATABASE, model="test", context=16384,
-                                    progress=lambda *_: None, api=MockSelector(DUPONT_RECIPE), mode="data")
+        frames = []
+        calculation_result(plan, self.docs, db=DATABASE, model="test", context=16384,
+                           progress=lambda *_: None, api=MockSelector(DUPONT_RECIPE), on_data=frames.append)
+        result = frames[-1]
         for _, group in result.groupby("company"):
             factors = group.set_index("metric").base
             self.assertTrue(factors.notna().all(), group.to_string())

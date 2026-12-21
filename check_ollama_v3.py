@@ -63,8 +63,8 @@ def test_query(folder, db):
     sample.write_text("The sample company reported revenue of INR 78 million.", encoding="utf8")
     run_ingest("DEMO", folder=folder, files=sample.name, db=db, vision="off",
                unit_model=None, embed_model=EMBED, semantic=False, validate_identity=False)
-    result = ask("What was the revenue in millions? Use digits.", "DEMO",
-                 mode="hybrid", files=sample.name, model=TEXT, db=db)
+    result = ask("Summarize the reported financial performance. Quote the source with digits.", "DEMO",
+                 files=sample.name, model=TEXT, db=db)
     if not re.search(r"\b78\b", result):
         raise ValueError("Generated answer did not contain the sample revenue.")
     return "Embedded, retrieved and answered the test question"
