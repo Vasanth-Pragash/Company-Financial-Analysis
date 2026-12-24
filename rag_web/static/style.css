@@ -96,6 +96,8 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .composer textarea {display:block;resize:none;width:100%;min-height:56px;max-height:170px;border:0;outline:none!important;color:var(--ink);line-height:1.6;padding:4px 0 4px;font-size:14px;background:transparent}
 .composer textarea::placeholder {color:#82908f}
 .composer-actions {display:flex;align-items:center;gap:12px;min-width:0}
+.attach-workbook {border:1px solid #cad8d4;border-radius:7px;background:#fff;color:#285b4d;padding:7px 9px;font-size:12px;white-space:nowrap;cursor:pointer}
+.workbook-name {max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#50645b}
 .composer-hint {font-size:10px;color:#85928f;margin-left:auto}
 .send {flex-shrink:0;border:0;background:var(--green);color:white;border-radius:9px;width:36px;height:36px;font-size:24px;font-weight:500;line-height:1}
 .send:hover:not(:disabled) {background:#0e5749}

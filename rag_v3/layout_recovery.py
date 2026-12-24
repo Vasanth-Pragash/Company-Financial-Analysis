@@ -153,6 +153,10 @@ def recover_statement_spreads(docs,statements):
     recovered=[]
     checked=set()
     for doc in docs:
+        # A query-local spread recovery already separated all primary tables.
+        if "query_original_facts" in doc:
+            recovered.append(doc)
+            continue
         path=Path(doc["path"])
         if path.suffix.lower()!=".pdf":
             recovered.append(doc)

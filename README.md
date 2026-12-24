@@ -53,6 +53,7 @@ Example questions:
 - Calculate ROIC for Aurobindo and Sun Pharma using their latest annual reports.
 - What drives Aurobindo's earnings, and what are its valuation risks?
 - Export the latest consolidated balance sheet to Excel.
+- Export Sun Pharma’s consolidated balance sheet, income statement and cash flow statement for FY2026 to Excel.
 
 The chat supports conversation history, chat import/export, source references and document management. You can re-ingest individual files, include or exclude them from queries, or remove their indexed data.
 
@@ -65,6 +66,23 @@ print(answer_question("What drove ACME's revenue growth last year?"))
 ```
 
 All natural-language questions require the local language model. Review the original sources and any calculation assumptions before relying on an answer.
+
+### Financial statement workbooks
+
+Full-statement requests produce one Excel file with a separate tab for each statement. Line items run down the left, periods run across the top in chronological order, and one source column names the original filing and page. Units are stated once above the statement. Detailed original figures and reconciliations remain in `Source Cells` and `Checks`.
+
+- Annual: "Export KVB's financial statements for FY2025."
+- Historical: "Export Aurobindo Pharma's financial statements from FY2025 to FY2026."
+- Latest: "Export ICICI Bank's financial statements from its latest annual report." Latest means the most recent indexed eligible filing.
+- Quarterly: "Export KVB's balance sheet and income statement for Q1-Q3 FY2026."
+- Annual starting point: "Start from the FY2025 annual report and add Q1-Q3 FY2026 to the balance sheet and income statement."
+- Extend: click **Attach Excel**, select a financial statement .xlsx, and ask "Append KVB's Q3 FY2026 balance sheet and income statement."
+
+Use the matching annual report for annual periods and quarterly presentations or financial results for quarters. A quarterly presentation may contain condensed statements or omit cash flow entirely. Cumulative and annual flows are never silently substituted for standalone quarters. A missing requested statement blocks the export. A compatible workbook has recognizable statement tabs, line items and explicit fiscal-period headers, with a currency and scale above each header. An update writes a new workbook, preserves earlier figures and formulas, and refuses duplicate or earlier periods. Unmatched reported line items get separate rows rather than guessed matches.
+
+Python reads clearly structured tables directly from the original filing, including multi-page and two-page spreads, nested subtotals and separately printed detail/total columns. The model helps locate and interpret more difficult layouts and accounting reconciliations. The same extraction and validation rules apply to banks, industrial companies and insurers; the document's printed structure determines which checks are used. Every figure has a source file, page and row reference. Dates, scope, units, row coverage, signs and totals are checked before writing and reopening the workbook. Comparative columns are preserved when asking for a latest report without a specific period. An explicitly requested period is not replaced with a different period or YTD figure. Unresolved source evidence or failed checks block the export instead of presenting partial financial statements as DCF-ready. Image-only PDF recovery requires local Tesseract language data and an installed visual model. No re-ingestion is needed for sources already indexed and unchanged.
+
+Python API: `answer_question("Append KVB Q3 FY2026 to Excel", existing_workbook="quarterly.xlsx")`.
 
 ## Local data
 

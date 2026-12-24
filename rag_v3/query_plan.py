@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .lookup import metric_name, normalize, requested
+from .lookup import STATEMENTS, metric_name, normalize, requested
 from .metrics import metric_rule
 from .periods import period, year
 from .store import as_list, connect, DATABASE
@@ -38,6 +38,8 @@ def search_expansion(part):
         expansion.append("segment revenue sales product portfolio business breakdown operating profit segment results profitability revenue contribution mix disclosed margins")
     if re.search(r"\b(?:risks?|valuation|downside|concerns?|headwinds?|vulnerabil\w*)\b",part,re.I):
         expansion.append("material risks regulatory exposure competition pricing demand cost capital expenditure cash flow balance sheet uncertainty risk management")
+    if re.search(r"\b(?:sustainab\w*|persist\w*|recurr\w*|repeatab\w*|one.off)\b",part,re.I):
+        expansion.append("recurring operating performance exceptional items one-time gains margin durability asset utilisation competitive risks management outlook future investment")
     return " ".join(expansion)
 
 
@@ -210,7 +212,11 @@ def query_periods(question):
     if re.search(r"\b(?:quarterly|quarters|qoq|quarter by quarter)\b", question, re.I):
         expanded = []
         for value in found:
-            expanded.extend([f"Q{i} {value}" for i in range(1,5)] if re.fullmatch(r"FY\d{4}", value) else [value])
+            # A specifically named annual-report baseline remains annual.
+            annual_label = re.fullmatch(r"FY(\d{4})",value)
+            year_label = rf"FY\s*'?(?:{annual_label[1]}|{annual_label[1][-2:]})" if annual_label else ""
+            baseline = bool(year_label and re.search(rf"(?:{year_label}\s+annual report|annual report\s+(?:for\s+)?{year_label})",question,re.I))
+            expanded.extend([f"Q{i} {value}" for i in range(1,5)] if annual_label and not baseline else [value])
         found = list(dict.fromkeys(expanded))
     return found
 
@@ -256,6 +262,7 @@ class QueryPlan:
     inspect_images: bool = False
     # These are request-local instructions, not a catalogue of metrics.
     calculation_request: str = ""
+    calculation_metrics: list[str] = field(default_factory=list)
     model_planned: bool = False
     clarification: str = ""
     export_requested: bool = False
@@ -270,6 +277,24 @@ def require_model(llm=True):
         raise PlanningError("All natural-language queries require the local language model. The non-model query mode has been removed.")
 
 
+def statement_types(values):
+    """Normalize the three existing statement tools; don't invent new tools."""
+    aliases = {normalize(alias): kind for kind, names in STATEMENTS.items() for alias in (kind, *names)}
+    aliases.update({"statement of profit and loss": "income_statement", "cash flow statement": "cash_flow"})
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        return [], [str(values)[:100]] if values is not None else []
+    valid, invalid = [], []
+    for value in values:
+        kind = aliases.get(normalize(value)) if isinstance(value, str) else None
+        if kind:
+            valid.append(kind)
+        else:
+            invalid.append(str(value)[:100])
+    return list(dict.fromkeys(valid)), invalid
+
+
 def interpret_question(question, registry, *, model, api, context, filters):
     """Ask the model to plan work before deterministic lookup or retrieval."""
     if api is None:
@@ -281,7 +306,9 @@ def interpret_question(question, registry, *, model, api, context, filters):
               "Return companies (exact catalog keys), unknown_companies (explicitly requested but absent names), "
               "reported_metrics (list of objects with name, unit_kind, period_kind and direction), "
               "calculation (a concise natural-language instruction specifying the derived metrics or decompositions to calculate, or empty string), "
-              "research_questions (list of focused evidence questions for interpretation, drivers, comparison and qualitative analysis, or empty list), "
+              "calculation_metrics (names of the requested calculation outputs; use the same names consistently throughout the plan), "
+              "research_requested (true only when the user's actual question requests narrative interpretation, drivers, qualitative comparison or source reading), "
+              "research_questions (focused questions for that requested qualitative work, otherwise empty), "
               "statements (list of balance_sheet, income_statement, cash_flow only when the actual statements are requested), "
               "periods (explicit fiscal periods only, such as FY2026 or Q2 FY2026; empty for latest or relative dates), "
               "scope (standalone, consolidated, or empty), document_types (annual report, presentation, transcript, results, or empty), "
@@ -293,11 +320,19 @@ def interpret_question(question, registry, *, model, api, context, filters):
               "When the user requests a value commonly disclosed by the company, prefer reported_metrics using ordinary accounting labels; "
               "do not recalculate a published value unnecessarily. The workflow can attempt a derivation if lookup fails. "
               "For a requested calculation, decomposition, or metric unlikely to be directly disclosed, set calculation even if the user says 'what is' rather than 'calculate'; use any financial metric you understand. "
+              "Assign each requested metric to either reported_metrics or calculation_metrics, never both, unless the user explicitly requests both methods. "
+              "A simple request for a value, ranking or calculation is NOT a request for drivers or research. Looking up formula inputs, checking disclosures, and verifying numbers are internal tool work, not research questions. "
+              "For example, 'What is the latest ROIC?' needs a value, formula and sources, not research on NOPAT, invested capital, or reasons for performance. "
               "If the user explicitly wants an as-reported value, do not substitute a calculated definition. "
               "Use both calculation and research_questions if useful; open-ended questions can require supporting calculations, not merely text retrieval. "
               "Keep numerical and qualitative requests distinct; do not treat risks, products, processes, catalysts or strategy as financial row labels. "
-              "When a calculated metric requires balance-sheet or income-statement inputs, don't request the entire statement as output. "
+              "Statements is an output tool, NOT a description of the documents or evidence you need to read. "
+              "For drivers, profitability, sustainability or financial comparisons use research_questions and supporting calculations, not statements. "
+              "The only valid statement output types are balance_sheet, income_statement, cash_flow. Leave statements empty unless the user wants the actual full statement(s). For a workbook with all financial statements, select all three. For a workbook with one or two, select exactly those. For statement exports, do not select calculated metrics or research tools unless separately requested. For full fiscal-year statement exports, the matching annual report is the default source; do not substitute quarterly filings. Respect an explicitly named alternative source, such as a presentation or financial results. Leave scope empty unless the user requests standalone or consolidated accounts. "
+              "When asked why one company's financial ratios are better than another's, establish comparable values and definitions before explaining differences. "
+              "For sustainability, distinguish recurring drivers from exceptional items, risks, and uncertain forward-looking assumptions. "
               "Preserve all explicit requests, company restrictions, dates, formulas and conventions. Do not invent periods or values. "
+              "If existing_workbook_statements is supplied, the user wants an updated Excel workbook. Use the existing tabs unless the user requests a subset or additional statements. "
               "Select the actual company keys from the catalog, including peers when asked. Do not invent companies. "
               "If no company can reasonably be inferred, ask a clarification; select the entire catalog only when the question warrants it.")
     payload = json.dumps({"catalog": aliases, "question": question, "explicit_filters": filters}, default=str, ensure_ascii=False)
@@ -311,12 +346,14 @@ def interpret_question(question, registry, *, model, api, context, filters):
 
 def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=None,
                   periods=None, statements=None, scope=None, pages=None, annual_only=False,
-                  llm=True, model="qwen3:14b", api=None, context=16384):
+                  llm=True, model="qwen3:14b", api=None, context=16384, workbook_kinds=None):
     """Require a model-selected plan; Python validates filters and tool arguments."""
     require_model(llm)
     registry = catalog(db)
     filters = dict(company=company, files=files, metrics=metrics, periods=periods,
                    statements=statements, scope=scope, pages=pages, annual_only=annual_only)
+    if workbook_kinds is not None:
+        filters["existing_workbook_statements"] = workbook_kinds
     try:
         data = interpret_question(question, registry, model=model, api=api, context=context, filters=filters)
     except Exception as error:
@@ -394,12 +431,35 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
         if fields:
             dynamic_rules[name] = fields
 
-    research = strings("research_questions")
     calculation = instruction("calculation")
+    calculation_metrics = [metric_name(name) for name in strings("calculation_metrics")]
     clarification = instruction("clarification")
-    requested_statements = strings("statements")
-    if not set(requested_statements) <= {"balance_sheet","income_statement","cash_flow"}:
-        raise PlanningError("The model proposed an unknown statement type. Please retry.")
+    requested_statements, unsupported = statement_types(data.get("statements"))
+    if workbook_kinds is not None:
+        data["export_excel"] = True
+        if not requested(question)["statements"] and workbook_kinds:
+            requested_statements = list(workbook_kinds)
+    # Model-first planning, followed by preservation of explicit workbook scope.
+    if data.get("export_excel") is True or re.search(r"\b(?:excel|xlsx|workbook)\b", question, re.I):
+        explicit_statements = requested(question)["statements"]
+        if re.search(r"\b(?:only|just)\b",question,re.I):
+            specific = requested(re.sub(r"\bfinancial statements?\b", "", question, flags=re.I))["statements"]
+            if specific:
+                explicit_statements = specific
+        if explicit_statements:
+            requested_statements = explicit_statements
+            data["export_excel"] = True
+    research = strings("research_questions")
+    if data.get("research_requested") is False and (dynamic_metrics or calculation or requested_statements):
+        research = []
+    elif data.get("research_requested") is True and not research:
+        # The model explicitly selected research, even if it omitted a list
+        # of subquestions. Use the original request as its evidence question.
+        research = [question]
+    if unsupported and not (dynamic_metrics or calculation or research or requested_statements or clarification):
+        # Don't turn a malformed optional tool into a failure of a valid
+        # analysis. If it was the only selected tool, clarify the request.
+        clarification = "I couldn't identify the requested financial statement. Please specify what you want to retrieve or analyze."
     if not (dynamic_metrics or calculation or research or requested_statements or clarification):
         raise PlanningError("The local model did not produce a usable query plan. Please retry or clarify the question.")
     if not names and not clarification:
@@ -416,12 +476,18 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
     doc_types = [kind for kind, pattern in TYPES.items() if re.search(pattern, question, re.I)]
     if annual_only:
         doc_types = ["annual report"]
-    elif not doc_types:
+    elif not doc_types and not (requested_statements and data.get("export_excel") is True):
         doc_types = [t for t in strings("document_types") if t in TYPES]
     explicit_scopes = re.findall(r"\b(?:consolidated|standalone)\b",question,re.I)
     scopes = set(s.lower() for s in explicit_scopes)
     model_scope = instruction("scope")
     chosen_scope = scope or (next(iter(scopes)) if len(scopes)==1 else model_scope if not scopes and model_scope in {"standalone","consolidated"} else None)
+    # An unspecified scope is not a request for consolidated/standalone data.
+    # Let the original primary statement establish its scope; do not let an
+    # inferred model preference exclude a valid annual report.
+    if (requested_statements and data.get("export_excel") is True and not scope and not scopes and
+            not re.search(r"\b(?:group accounts|parent(?: company)? accounts|parent.only)\b",question,re.I)):
+        chosen_scope = None
     location = re.search(r"\b(?:page|slide)\s+(\d+)\b",question,re.I)
     plan = QueryPlan(
         question, names, list(dict.fromkeys(metric_name(m) for m in as_list(metrics))) if metrics is not None else list(dict.fromkeys(dynamic_metrics)),
@@ -430,11 +496,14 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
         bool(re.search(r"\b(latest|most recent|newest|current)\b",question,re.I)) and not dates,
         bool(re.search(r"\b(compare|comparison|rank|ranking|peer[s]?|versus|vs|across|benchmark)\b",question,re.I)),
         bool(research), sub_questions=research or [question], metric_overrides=dynamic_rules,
-        calculation_request=calculation, model_planned=True, clarification=clarification,
+        calculation_request=calculation, calculation_metrics=calculation_metrics,
+        model_planned=True, clarification=clarification,
         export_requested=data.get("export_excel") is True,
     )
     if unknown:
         plan.notes.append("Not in the index: " + ", ".join(dict.fromkeys(unknown)))
+    if unsupported:
+        plan.notes.append("Ignored unsupported statement tool argument(s): " + ", ".join(unsupported))
     plan.company_aliases = {c: sorted(registry[c]["aliases"]) for c in names}
     # Explicit full-source and visual requests are tool constraints, not metric routing.
     plan.read_all = data.get("read_all") is True or bool(re.search(

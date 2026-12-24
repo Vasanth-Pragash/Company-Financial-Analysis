@@ -34,6 +34,8 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
     settings.pop("mode",None)
     settings.pop("llm",None)  # Old queued requests cannot disable model planning.
     vision_model = settings.pop("vision_model",None)
+    upload_token = settings.pop("workbook_upload",None)
+    upload = Path(data_dir)/"uploads"/(upload_token+".xlsx") if isinstance(upload_token,str) and re.fullmatch(r"[0-9a-f]{32}",upload_token) else None
     def progress(text):
         # Keep the actual execution trace in the server console; the browser
         # only needs the latest status and the completed answer's audit.
@@ -63,6 +65,10 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         if vision_model:
             options["fallback_vision_model"] = vision_model
         options["export_destination"] = export
+        if upload_token:
+            if not upload or not upload.is_file():
+                raise LookupError("The attached workbook is unavailable. Attach it again and retry.")
+            options["existing_workbook"] = upload
         result = answer(standalone, **options)
         payload = {}
         if isinstance(result,pd.DataFrame):
@@ -73,7 +79,8 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         elif isinstance(result,Path):
             if result.resolve() != export.resolve() or not export.is_file():
                 raise ValueError("Unexpected export destination.")
-            content = "### Financial workbook ready\nYour Excel export preserves the reported values, units, source references and review flags."
+            content = ("### Financial workbook ready\nThe workbook contains reported values, units and source references. "
+                       "For full financial statements, source-cell and accounting reconciliation checks must pass before publication.")
             payload["download"] = True
         else:
             content = str(result)
@@ -111,3 +118,6 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         explanation = str(error) if isinstance(error,(PlanningError,LookupError,FileNotFoundError)) else (
             "Query V3 could not finish this request. Check that Ollama and the financial index are available, then try again. Details are in the server console.")
         store.finish(message_id,explanation,{},standalone,status="error")
+    finally:
+        if upload:
+            upload.unlink(missing_ok=True)

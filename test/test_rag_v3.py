@@ -381,14 +381,19 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(data.base.tolist(), [Decimal(".0377"), Decimal(".0382")])
 
     def test_workbook(self):
+        # The former exporter wrote even unreconciled statements. Full statement
+        # requests now require source recovery and must not publish a workbook
+        # if that mandatory model/validation step fails.
         with tempfile.TemporaryDirectory() as folder:
-            path = planned_call(answer_question,"Write all three statements to Excel",
-                                   model_response(["KVB"],statements=list(STATEMENTS),export=True),files=REPORT,
-                                   excel=Path(folder) / "test.xlsx")
-            book = load_workbook(path)
-            self.assertEqual(book["Balance Sheet"]["E4"].value, 1610249)
-            self.assertEqual(book["Inputs"]["D4"].value, 1610249000)
-            self.assertEqual(book["Checks"]["G13"].value, "Review")
+            path = Path(folder) / "test.xlsx"
+            from rag_v3.statement_export import StatementValidationError
+            with patch("rag_v3.query.validated_export", side_effect=StatementValidationError("Unresolved source reconciliation")) as exporter:
+                with self.assertRaises(StatementValidationError):
+                    planned_call(answer_question,"Write all three statements to Excel",
+                                 model_response(["KVB"],statements=list(STATEMENTS),export=True),
+                                 files=REPORT,excel=path)
+                self.assertEqual(exporter.call_args.args[0].statements,list(STATEMENTS))
+            self.assertFalse(path.exists())
 
     @patch("rag_v3.search.client")
     @patch("rag_v3.reader.client")

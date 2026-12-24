@@ -17,7 +17,7 @@ class Cell(NamedTuple):
         return (self.left + self.right) / 2
 
 
-def pdf_rows(page):
+def pdf_rows(page, *, tolerance=.42):
     # A PDF line typically contains one cell, even where get_text() loses
     # the layout. Keep its bounds and remove only marked superscript notes.
     runs = []
@@ -34,7 +34,7 @@ def pdf_rows(page):
     # Use the local font height so the same logic works on slides and reports.
     rows = []
     for y, height, cell in sorted(runs):
-        if not rows or y - baseline > min(height, line_height) * 0.42:
+        if not rows or y - baseline > min(height, line_height) * tolerance:
             baseline, line_height = y, height
             rows.append([])
         rows[-1].append(cell)

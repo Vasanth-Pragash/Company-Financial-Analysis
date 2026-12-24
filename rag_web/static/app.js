@@ -24,6 +24,11 @@ function updateComposer() {
   $("send").disabled=state.loading || !!state.pending || !$("question").value.trim();
   $("composer-hint").textContent=state.pending?"Research in progress — you can switch chats":"Enter to send · Shift+Enter for a new line";
 }
+function updateWorkbookAttachment() {
+  const file=$("workbook-file").files[0];
+  $("workbook-name").textContent=file?file.name:"";
+  show($("clear-workbook"),!!file);
+}
 function sidebar(open) {
   $("sidebar").classList.toggle("open",open); $("backdrop").classList.toggle("open",open);
 }
@@ -72,12 +77,14 @@ function stopPoll() { clearTimeout(pollTimer); state.pending=null; }
 function newChat() {
   ++state.selection; stopPoll(); state.chat=null; state.messages=[]; state.older=false; state.loading=false;
   localStorage.removeItem("query-v3-active-chat"); $("thread").replaceChildren(); $("question").value="";
+  $("workbook-file").value="";updateWorkbookAttachment();
   notice(); setView(); renderChats(); sidebar(false); $("question").focus();
 }
 async function openChat(id) {
   const version=++state.selection; stopPoll(); notice(); sidebar(false); state.loading=true; updateComposer();
   // Clear the previous conversation immediately rather than showing its data under a new title.
   state.chat=null; state.messages=[]; $("thread").replaceChildren(); getTitle();
+  $("workbook-file").value="";updateWorkbookAttachment();
   try {
     const data=await api("/api/chats/"+id+"/messages");
     if (version!==state.selection) return;
@@ -300,9 +307,15 @@ async function submit(event) {
     if(!chat)chat=await api("/api/chats","POST",{});
     if(selection!==state.selection){loadChats();return;}
     state.chat=chat;localStorage.setItem("query-v3-active-chat",chat.id);
-    await api("/api/chats/"+chat.id+"/messages","POST",{question});
+    const workbook=$("workbook-file").files[0];
+    if(workbook) {
+      const form=new FormData();form.append("question",question);form.append("workbook",workbook);
+      const response=await fetch("/api/chats/"+chat.id+"/messages",{method:"POST",headers:{"X-Query-Client":"local"},body:form});
+      const result=await response.json();if(!response.ok)throw new Error(result.error||"Workbook upload failed.");
+    } else await api("/api/chats/"+chat.id+"/messages","POST",{question});
     if(selection!==state.selection){loadChats();return;}
     $("question").value="";
+    $("workbook-file").value="";updateWorkbookAttachment();
     const data=await api("/api/chats/"+chat.id+"/messages");
     if(selection!==state.selection)return;
     state.chat=data.chat;state.messages=data.messages;state.older=data.more;
@@ -415,6 +428,9 @@ $("action-cancel").onclick=()=>$("action-dialog").close();$("action-confirm").on
 $("preview-close").onclick=()=>$("preview-dialog").close();
 $("load-chats").onclick=()=>loadChats(true);$("search").addEventListener("input",()=>{clearTimeout(searchTimer);searchTimer=setTimeout(loadChats,180);});
 $("composer").addEventListener("submit",submit);$("question").addEventListener("input",updateComposer);
+$("attach-workbook").onclick=()=>$("workbook-file").click();
+$("workbook-file").onchange=updateWorkbookAttachment;
+$("clear-workbook").onclick=()=>{$("workbook-file").value="";updateWorkbookAttachment();};
 $("question").addEventListener("keydown",event=>{if(event.key==="Enter"&&!event.shiftKey&&!event.isComposing){event.preventDefault();submit();}});
 document.addEventListener("keydown",event=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="k"){event.preventDefault();newChat();}});
 let resizeTimer;window.addEventListener("resize",()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>document.querySelectorAll(".chart-area canvas").forEach(drawChart),140);});

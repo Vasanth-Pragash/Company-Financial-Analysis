@@ -239,6 +239,40 @@ class WebQueryTests(unittest.IsolatedAsyncioTestCase):
         await self.client.delete(f"/api/chats/{chat['id']}")
         self.assertFalse(path.exists())
 
+    async def test_excel_attachment_is_local_and_removed_after_job(self):
+        from aiohttp import FormData
+        from io import BytesIO
+        from openpyxl import Workbook
+        from rag_web.worker import run_job
+        from pathlib import Path
+        original=Workbook();original.active.title='Income Statement'
+        original.active.append(['Line item','Q1 FY2026']);original.active.append(['Revenue',100])
+        buffer=BytesIO();original.save(buffer);original.close()
+        def answer(question, **options):
+            self.assertIn('Q2 FY2026',question)
+            upload=Path(options['existing_workbook'])
+            self.assertEqual(upload.read_bytes(),buffer.getvalue())
+            target=Path(options['export_destination']);target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_bytes(upload.read_bytes())
+            return target
+        def worker(store,job,db,data_dir,defaults):
+            return run_job(store,job,db,data_dir,defaults,answer=answer)
+        chat=await (await self.client.post('/api/chats')).json()
+        form=FormData();form.add_field('question','Append ALPHA Q2 FY2026');form.add_field('workbook',buffer.getvalue(),filename='quarterly.xlsx',content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        with patch('rag_web.app.run_job',side_effect=worker):
+            response=await self.client.post(f"/api/chats/{chat['id']}/messages",data=form)
+            self.assertEqual(response.status,202,await response.text())
+            message_id=(await response.json())['id']
+            for _ in range(120):
+                message=await (await self.client.get(f'/api/messages/{message_id}')).json()
+                if message['status'] not in {'queued','running'}:
+                    self.assertEqual(message['status'],'complete',message)
+                    self.assertTrue(message['download'])
+                    break
+                await asyncio.sleep(.1)
+            else:self.fail('Workbook update did not finish')
+        self.assertFalse(list((self.folder/'chat'/'uploads').glob('*.xlsx')))
+
     async def test_backup_round_trip_with_chart_workbook_context_and_existing_chats(self):
         chat = await (await self.client.post("/api/chats")).json()
         chart = await self.send(chat["id"],"Compare NIM for ALPHA and BETA Q1-Q2 FY26")

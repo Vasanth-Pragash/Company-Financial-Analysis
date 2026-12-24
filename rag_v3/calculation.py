@@ -14,7 +14,7 @@ import pandas as pd
 
 from .layout_recovery import recover_statement_spreads
 from .lookup import lookup
-from .metrics import normalize, unit_kind
+from .metrics import matching_metric, normalize, unit_kind
 from .query_plan import document_periods, file_type, period_sort
 from .search import client
 
@@ -117,6 +117,12 @@ values and qualitative research are handled separately. Do not calculate unrelat
 The available_statement_labels are native source hints, not a complete catalogue or verified
 input values. Prefer decomposing concepts into actual accounting rows rather than expecting
 a precomputed intermediate such as operating profit or invested capital to exist.
+If the catalogue has no explicitly labelled operating profit, EBIT or other required subtotal,
+define it from appropriate available statement components, not a guessed direct row. Total expenses
+are costs, not operating income or profit; total income is not operating profit either. Clearly state
+any proxy and its limitations and never silently replace a requested concept. For effective tax rate,
+use total tax expense divided by profit before tax, not EBIT or operating income.
+When requested_output_names are supplied, use those exact names for the outputs.
 Return JSON with status (calculate, clarify, or reported), clarification, assumptions (list of strings),
 inputs (object keyed by short ASCII variable names), intermediates (optional object mapping variable
 names to arithmetic expressions), and outputs (list).
@@ -227,7 +233,21 @@ def validate_recipe(recipe):
     expanded_outputs = []
     for output in outputs:
         expression = expand_formula(output["expression"], inputs, intermediates)
-        variables = {node.id for node in ast.walk(parse_formula(expression)) if isinstance(node, ast.Name)}
+        tree = parse_formula(expression)
+        variables = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        # A conventional after-tax adjustment cannot use tax expense divided
+        # by operating profit as the effective tax rate. This is an accounting
+        # check on the inputs, independent of the requested output metric.
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub)
+                    and isinstance(node.left, ast.Constant) and node.left.value == 1
+                    and isinstance(node.right, ast.BinOp) and isinstance(node.right.op, ast.Div)
+                    and isinstance(node.right.left, ast.Name) and isinstance(node.right.right, ast.Name)):
+                numerator = normalize(inputs[node.right.left.id]["description"])
+                denominator = normalize(inputs[node.right.right.id]["description"])
+                if (re.search(r"\btax (?:expense|expenses|charge)\b", numerator)
+                        and re.search(r"\b(?:operating (?:income|profit|earnings)|ebit|ebitda)\b", denominator)):
+                    raise ValueError("For a conventional effective tax rate, use tax expense / profit before tax, not operating profit. Clarify if a different convention was explicitly requested.")
         if not variables:
             raise ValueError("Each output must reference at least one declared source input.")
         used.update(variables)
@@ -363,10 +383,41 @@ for sum, use one reported total OR all non-overlapping components, never both. F
 non-current borrowings when requested (separate rows may have identical labels but distinct note and row numbers);
 don't count lease liabilities unless the definition includes them. Distinguish parent-only from total group equity
 and profit. Don't confuse other income with sales, current tax with total tax, or adjusted with unadjusted.
+Check the printed row label against the actual accounting meaning in the input description, not merely its
+position or section. Expenses/costs are not revenue, income or profit. Revenue and total income are not
+operating profit. Do not use a different subtotal just because the desired line is absent. If given a repair
+request, correct only the rejected or missing inputs, respecting the same formula and already selected IDs.
 Use only rows marked available. When no exact match, conflicting values, or incomplete component
 coverage (including an unverified component), use missing, not a proxy or zero.
 The same input ID must not be assigned to two different variables. Catalogue columns:
 ID, PDF page, statement, period, printed row label, section, note, row position, unit, availability."""
+
+
+def input_label_conflict(spec, row):
+    """Reject obvious accounting opposites; do not maintain a list of ratio formulas."""
+    if spec["statement"] != "income_statement":
+        return ""
+    # Descriptions often contain explanatory clauses after a comma. The
+    # actual concept comes first (e.g. 'operating income, after expenses').
+    meaning = normalize(re.split(r"[,;]", spec["description"], maxsplit=1)[0])
+    label = normalize(row.get("label", ""))
+    earnings = r"\b(?:profit|income|earnings|revenue|sales|ebit|ebitda)\b"
+    expenses = r"\b(?:expenses?|costs?)\b"
+    if re.search(earnings, meaning) and not re.search(expenses, meaning):
+        if re.search(expenses, label) and not re.search(earnings, label):
+            return "Expenses or costs cannot be substituted for income or profit."
+        if (spec["unit"] == "currency" and
+                re.search(r"\b(?:operating (?:income|profit|earnings)|ebit|earnings before interest and tax(?:es)?)\b", meaning)):
+            if not re.search(r"\b(?:operating (?:income|profit|earnings|loss|result)|(?:profit|loss) from operations|ebit|(?:profit|earnings) before interest and tax(?:es)?)\b", label):
+                return "The source row does not explicitly identify operating profit or EBIT; derive it from appropriate components instead."
+    return ""
+
+
+def statement_label(label):
+    """Ignore statement numbering and printed subtotal arithmetic, not accounting words."""
+    label = re.sub(r"^\s*(?:\([ivxlc]+\)|[ivxlc]+[.)]?)\s+", "", str(label), flags=re.I)
+    label = re.sub(r"\s*\([ivxlc\s+\-*/]+\)\s*$", "", label, flags=re.I)
+    return normalize(label)
 
 
 def bind_inputs(inputs, mapping, cells, period, fiscal_end):
@@ -399,6 +450,22 @@ def bind_inputs(inputs, mapping, cells, period, fiscal_end):
         if any(unit_kind(r["unit"]) != spec["unit"] for r in rows):
             missing[name] = "Selected cells do not have the required input unit."
             continue
+        conflicts = [(row, input_label_conflict(spec, row)) for row in rows]
+        if any(reason for _, reason in conflicts):
+            row, reason = next((row, reason) for row, reason in conflicts if reason)
+            missing[name] = f"{reason} Selected row: {row.get('label', '')}."
+            continue
+        if spec["aggregation"] == "single":
+            # A unique exact printed label is stronger evidence than a
+            # semantically similar row chosen by the model. This applies to
+            # arbitrary accounting inputs, without listing every metric.
+            meaning = statement_label(re.split(r"[,;]", spec["description"], maxsplit=1)[0])
+            exact = [key for key, row in cells.items() if row["statement"] == spec["statement"]
+                     and row["period"] == expected and unit_kind(row["unit"]) == spec["unit"]
+                     and statement_label(row.get("label", "")) == meaning]
+            if len(exact) == 1 and exact[0] not in ids:
+                missing[name] = f"A different row ({exact[0]}) has the exact requested printed label."
+                continue
         if spec["aggregation"] == "sum":
             # Identically labelled rows often appear under current and non-
             # current headings. If the total is constructed from those rows,
@@ -445,7 +512,7 @@ def output_value(result, unit):
 
 
 def calculation_result(plan, docs, *, db, model, context, progress, on_data=None,
-                       on_audit=None, api=None, fallback=False):
+                       on_audit=None, api=None, fallback=False, targets=None):
     """Return a calculated answer, a clarification, or None for a reported-only request."""
     if plan.document_types and "annual report" not in plan.document_types:
         return "Derived statement calculations currently require annual reports. Please select annual reports or request reported figures from the other documents."
@@ -457,7 +524,15 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
     model = model or "qwen3:14b"
     api = api or client(timeout=180)
     scope = plan.scope or "consolidated"
-    filings = list(annual_sources(plan, docs))
+    # Recover side-by-side primary statements before planning the formula, not
+    # only when mapping inputs. Otherwise the recipe can see no usable labels
+    # even though the later statement catalogue has the exact rows.
+    filings = []
+    for company, period, selected, reason in annual_sources(plan, docs):
+        if targets and not any(c == company and p in {period, "Unresolved period"} for c, _, p in targets):
+            continue
+        primary = [page for page in selected if primary_scope(page) == scope]
+        filings.append((company, period, recover_statement_spreads(primary, STATEMENT_KINDS), reason))
     # Report the source scope independently of formula generation. These
     # pages have matching primary-statement headings, but have not yet been
     # bound to individual financial inputs.
@@ -481,18 +556,21 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
             if primary_scope(page) != scope:
                 continue
             try:
-                facts = json.loads(page.get("native_facts") or "[]")
+                facts = json.loads(page.get("facts") or "[]")
             except (ValueError, TypeError):
                 continue
             for fact in facts:
                 kind, label = fact.get("statement"), fact.get("label")
-                if kind in STATEMENT_KINDS and isinstance(label, str) and label:
+                if (kind in STATEMENT_KINDS and isinstance(label, str) and label
+                        and fact.get("origin") not in {"semantic", "vision"} and not fact.get("extraction_model")):
                     labels.setdefault(kind, {}).setdefault(label[:160], None)
     # Bound prompt size across large peer groups; no source values are omitted
     # from binding because this list is only a hint to the formula planner.
     label_budget = max(1000, min(context // 2, 6000)) // max(1, len(labels))
     hints = {kind: "; ".join(rows)[:label_budget] for kind, rows in labels.items()}
+    requested_names = list(dict.fromkeys(m for _, m, _ in targets)) if targets else plan.calculation_metrics
     payload = {"question": plan.question, "calculation_objective": plan.calculation_request,
+               "requested_output_names": requested_names,
                "reported_value_unavailable": fallback, "available_statement_labels": hints}
     recipe = None
     try:
@@ -512,6 +590,11 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
                 if status != "calculate":
                     raise ValueError("The model did not classify the calculation request.")
                 inputs, outputs = validate_recipe(recipe)
+                if requested_names and not fallback:
+                    covered = {matching_metric(output["name"], requested_names) for output in outputs}
+                    absent = set(requested_names) - covered
+                    if absent:
+                        raise ValueError("Missing requested calculation outputs: " + ", ".join(sorted(absent)))
                 break
             except (ValueError, SyntaxError, TypeError, KeyError, DecimalException) as error:
                 if on_audit is not None:
@@ -540,25 +623,29 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
                 "The calculation planner is unavailable. No derived value was produced; please retry with the local model running.")
     lines = ["### Calculated financial analysis",
              "These results are calculated from statement inputs, not presented as directly reported metrics.",
-             f"Reporting basis: {scope}; latest available annual report per company unless a fiscal year was explicitly requested.",
-             "The local model selects the accounting rows and proposes the formula; arithmetic and unit/period checks are deterministic. Review cited rows and conventions."]
+             f"Reporting basis: {scope}; {'requested fiscal year(s)' if plan.periods else 'latest available annual report per company'}."]
     lines.extend(note for note in plan.notes if note.startswith("Not in the index:") or "No unambiguous company" in note)
     assumptions = recipe.get("assumptions", [])
     if isinstance(assumptions, list):
         lines.extend(f"- Assumption: {s}" for s in assumptions if isinstance(s, str) and s.strip())
     lines.extend(["", "**Formula(s)**", *[f"- {o['name']} = `{o['expression']}`" for o in outputs]])
-    interpretation = [f"- {o['name']}: {o['interpretation']}" for o in outputs
-                      if isinstance(o.get("interpretation"),str) and o["interpretation"].strip()]
-    if interpretation:
-        lines.extend(["", "**How to interpret the components**", *interpretation])
     records = []
     for company, period, selected, reason in filings:
+        company_outputs = outputs
+        if targets:
+            wanted = [metric for c, metric, p in targets if c == company and p in {period, "Unresolved period"}]
+            company_outputs = [output for output in outputs if matching_metric(output["name"], wanted)]
+            if not company_outputs:
+                continue
+        required = {node.id for output in company_outputs for node in ast.walk(parse_formula(output["expression"]))
+                    if isinstance(node, ast.Name)}
+        company_inputs = {name: spec for name, spec in inputs.items() if name in required}
         progress(f"Calculation | {company} | {period} | selecting statement inputs")
         lines.extend(["", f"#### {company} — {period}"])
-        bound, detail, missing = {}, {}, dict.fromkeys(inputs, reason)
+        bound, detail, missing = {}, {}, dict.fromkeys(company_inputs, reason or "No primary statement found for the requested scope.")
         if selected:
             try:
-                cells = candidate_cells(company, period, selected, inputs, scope, db)
+                cells = candidate_cells(company, period, selected, company_inputs, scope, db)
                 if not cells:
                     raise ValueError("No verified numeric cells with the requested statement scope and dates.")
                 if on_audit is not None:
@@ -568,18 +655,35 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
                              +"\n".join(f"- {source}" for source in candidate_refs))
                 if len(json.dumps(catalogue_rows(cells)).encode()) > max(1000, (context-4000)*3):
                     raise ValueError("Statement row catalogue exceeds the configured model context; increase the context.")
-                mapping = model_json(api, model, context, MAPPING_PROMPT,
-                    {"inputs": inputs, "company": company, "period": period,
-                     "scope": scope, "rows": catalogue_rows(cells)})
-                bound, detail, missing = bind_inputs(inputs, mapping, cells, period, selected[0]["fiscal_end"])
+                selection_payload = {"inputs": company_inputs, "company": company, "period": period,
+                                     "scope": scope, "rows": catalogue_rows(cells)}
+                mapping = model_json(api, model, context, MAPPING_PROMPT, selection_payload)
+                bound, detail, missing = bind_inputs(company_inputs, mapping, cells, period, selected[0]["fiscal_end"])
+                if missing:
+                    # Repair only the failed inputs, using the same formula.
+                    # Good rows are retained and unavailable IDs are not offered again.
+                    progress(f"Calculation | {company} | {period} | checking {len(missing)} unresolved inputs")
+                    if on_audit is not None:
+                        on_audit("### Input mapping repair\n" + "\n".join(f"- {name}: {why}" for name, why in missing.items()))
+                    accepted = {name: mapping["mapping"][name] for name in bound}
+                    used = {key for keys in accepted.values() for key in keys}
+                    remaining = {key: row for key, row in cells.items() if key not in used}
+                    try:
+                        repaired = model_json(api, model, context, MAPPING_PROMPT, {
+                            **selection_payload, "inputs": {name: company_inputs[name] for name in missing},
+                            "rows": catalogue_rows(remaining), "rejected_mapping": {name: mapping.get("mapping", {}).get(name, []) for name in missing},
+                            "repair_reasons": missing,
+                        })
+                        recovered_bound, recovered_detail, missing = bind_inputs(
+                            {name: company_inputs[name] for name in missing}, repaired, remaining,
+                            period, selected[0]["fiscal_end"])
+                        bound.update(recovered_bound)
+                        detail.update(recovered_detail)
+                    except Exception as error:
+                        progress(f"Input mapping retry unavailable ({type(error).__name__}); keeping verified inputs.")
             except Exception as error:
-                missing = dict.fromkeys(inputs, f"Source input selection failed ({type(error).__name__}: {str(error)[:180]}).")
-        for name, rows in detail.items():
-            labels = " + ".join(f"{r['label']} ({r['raw']} {r['unit']}, {r['period']}, row {r.get('line')}, note {r.get('note') or '—'}) {ref(r)}" for r in rows)
-            lines.append(f"- `{name}` ({inputs[name]['description']}): {labels}")
-        for name, why in missing.items():
-            lines.append(f"- **Unresolved `{name}`** ({inputs[name]['description']}): {why}")
-        for output in outputs:
+                missing = dict.fromkeys(company_inputs, f"Source input selection failed ({type(error).__name__}: {str(error)[:180]}).")
+        for output in company_outputs:
             expression, name = output["expression"], output["name"]
             variables = {node.id for node in ast.walk(ast.parse(expression, mode="eval")) if isinstance(node, ast.Name)}
             relevant_rows = [r for var in sorted(variables) for r in detail.get(var, [])]
@@ -593,18 +697,28 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
             except (ValueError, SyntaxError, DecimalException) as error:
                 result, failure = None, str(error)
             lines.append(f"- **{name}: {value}**" if value is not None else f"- **{name}: not calculated** — {failure}.")
-            records.append(dict(company=company, metric=name.upper(), period=period, value=value,
+            matched = matching_metric(name, requested_names)
+            records.append(dict(company=company, metric=(matched or name).upper(), period=period, value=value,
                 base=result.value if result else None, unit=unit, scope=scope, basis="source inputs",
                 qualification=f"Calculated: {expression}", source=sources,
                 status="calculated from reported inputs" if result else "calculation review only",
                 source_quote="; ".join(f"{r['label']} {r['raw']} {r['unit']} ({r['period']}) {ref(r)}" for r in relevant_rows),
                 candidates=failure, rank=None, rank_direction=output.get("direction","none"), rank_note=""))
+        if detail:
+            lines.append("\n**Source inputs**")
+        for name, rows in detail.items():
+            labels = " + ".join(f"{r['label']} ({r['raw']} {r['unit']}, {r['period']}) {ref(r)}" for r in rows)
+            lines.append(f"- `{name}`: {labels}")
+        for name, why in missing.items():
+            lines.append(f"- **Unresolved `{name}`** ({inputs[name]['description']}): {why}")
     frame = pd.DataFrame(records)
+    if frame.empty:
+        return failed("The calculation planner did not provide an output matching the requested metric(s).")
     for output in outputs:
         direction = output.get("direction")
         if direction not in {"higher","lower"} or not re.search(r"\b(?:rank|better|best|highest|lowest|compare|comparison)\b", plan.question, re.I):
             continue
-        subset = frame[frame.metric == output["name"].upper()]
+        subset = frame[frame.metric == (matching_metric(output["name"], requested_names) or output["name"]).upper()]
         for period, group in subset.groupby("period"):
             if (len(group) == len(plan.companies) > 1 and group.base.notna().all()
                     and group.unit.nunique() == 1 and len({p["fiscal_end"] for p in docs if p["company"] in plan.companies}) == 1):

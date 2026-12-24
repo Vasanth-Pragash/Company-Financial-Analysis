@@ -111,6 +111,33 @@ class ArithmeticTests(unittest.TestCase):
         self.assertFalse(bound)
         self.assertIn("period", missing["prior"])
 
+    def test_expenses_are_not_operating_income(self):
+        inputs = {"operating_income": spec("Operating income, after operating expenses", "income_statement")}
+        row = dict(statement="income_statement", period="FY2026", unit="INR million",
+                   label="TOTAL EXPENSES (II)", status="parsed", base=Decimal("289695100000"))
+        bound, _, missing = bind_inputs(inputs, {"mapping": {"operating_income": ["c1"]}},
+                                        {"c1": row}, "FY2026", 3)
+        self.assertFalse(bound)
+        self.assertIn("cannot be substituted", missing["operating_income"])
+
+    def test_effective_tax_rate_cannot_use_operating_profit(self):
+        recipe = {"inputs": {"ebit": spec("Operating income", "income_statement"),
+                             "tax": spec("Total tax expense", "income_statement")},
+                  "outputs": [{"name": "After-tax operating profit", "unit": "currency",
+                               "expression": "ebit * (1 - tax / ebit)"}]}
+        with self.assertRaisesRegex(ValueError, "effective tax rate"):
+            validate_recipe(recipe)
+
+    def test_exact_label_prevents_similar_subtotal_substitution(self):
+        inputs = {"pbt": spec("Profit before tax", "income_statement")}
+        row = dict(statement="income_statement", period="FY2026", unit="INR million",
+                   status="parsed", base=Decimal("51118500000"))
+        cells = {"c1": {**row, "label": "VII PROFIT BEFORE TAX (V-VI)"},
+                 "c2": {**row, "label": "V PROFIT BEFORE EXCEPTIONAL ITEMS AND TAX (III+IV)"}}
+        bound, _, missing = bind_inputs(inputs, {"mapping": {"pbt": ["c2"]}}, cells, "FY2026", 3)
+        self.assertFalse(bound)
+        self.assertIn("c1", missing["pbt"])
+
     def test_recipe_rejects_undeclared_variables(self):
         recipe = {**ROIC_RECIPE, "outputs": [{"name":"ROIC", "expression":"pbt / guessed", "unit":"percent"}]}
         with self.assertRaises(ValueError):
@@ -193,6 +220,81 @@ class RealReportTests(unittest.TestCase):
         self.assertIn("not presented as directly reported", text)
         self.assertIn("p. 201", text)
         self.assertIn("p. 242", text)
+
+    def test_compare_returns_and_sustainability_survives_invalid_statement_argument(self):
+        question = ("Why are the ROTA and ROIC better for Sun Pharma than Aurobindo Pharma in FY2026, "
+                    "and are the reasons sustainable? Verify both with the same definitions.")
+        recipe = {**ROIC_RECIPE, "inputs": {**ROIC_RECIPE["inputs"],
+                                            "assets": DUPONT_RECIPE["inputs"]["assets"]},
+                  "outputs": [*ROIC_RECIPE["outputs"],
+                              {"name":"ROTA", "expression":"(pbt + finance) / assets", "unit":"percent"}]}
+        planner, frames, audits = Mock(), [], []
+        planner.chat.return_value = model_response(["AUROPHARMA", "SUNPHARMA"],
+            calculation="Calculate ROIC and ROTA consistently for both companies", calculation_metrics=["ROIC", "ROTA"],
+            statements=["profitability_analysis"], research_requested=True,
+            research=["Explain the differences in return drivers", "Assess whether these drivers are sustainable"])
+        with patch("rag_v3.search.client", return_value=planner), \
+             patch("rag_v3.calculation.client", return_value=MockSelector(recipe)), \
+             patch("rag_v3.query.retrieval_run", return_value={"selections": []}) as retrieval, \
+             patch("rag_v3.query.research", return_value="Evidence-based sustainability analysis.") as research:
+            answer = answer_question(question, db=DATABASE, model="test", show_retrieval=False,
+                                     on_data=frames.append, on_audit=audits.append)
+        self.assertEqual(len(frames[0]), 4)
+        self.assertTrue(frames[0].base.notna().all())
+        self.assertEqual(set(frames[0].company), {"SUNPHARMA", "AUROPHARMA"})
+        self.assertTrue(all(group.qualification.nunique()==1 for _, group in frames[0].groupby("metric")))
+        self.assertIn("sustainability analysis", answer)
+        self.assertIn("Ignored unsupported statement tool", "\n".join(audits))
+        retrieval.assert_called_once()
+        self.assertEqual(len(research.call_args.kwargs["resolved"]), 4)
+
+    def test_duplicate_roic_plan_recovers_spread_before_planning_and_repairs_only_bad_input(self):
+        class IncorrectFirstSelection(MockSelector):
+            def __init__(self):
+                super().__init__(ROIC_RECIPE)
+                self.recipe_calls = 0
+                self.selections = []
+
+            def chat(self, **kwargs):
+                payload = json.loads(kwargs["messages"][-1]["content"])
+                response = super().chat(**kwargs)
+                if "rows" not in payload:
+                    self.recipe_calls += 1
+                    # The old native parser had no typed income-statement
+                    # rows for this spread. Formula planning must see them.
+                    self.assert_labels(payload)
+                    return response
+                self.selections.append(set(payload["inputs"]))
+                if len(self.selections) == 1:
+                    mapping = json.loads(response["message"]["content"])
+                    mapping["mapping"]["pbt"] = [row[0] for row in payload["rows"] if "TOTAL EXPENSES" in row[4]]
+                    return {"message": {"content": json.dumps(mapping)}}
+                return response
+
+            @staticmethod
+            def assert_labels(payload):
+                labels = payload["available_statement_labels"]["income_statement"].upper()
+                assert "PROFIT BEFORE TAX" in labels and "FINANCE COSTS" in labels
+
+        selector, frames = IncorrectFirstSelection(), []
+        planner = Mock()
+        planner.chat.return_value = model_response(["AUROPHARMA"], ["Return on invested capital (ROIC)"],
+            calculation="Calculate ROIC", calculation_metrics=["ROIC"], research_requested=False,
+            research=["What is NOPAT?", "What is invested capital?"])
+        with patch("rag_v3.search.client", return_value=planner), \
+             patch("rag_v3.calculation.client", return_value=selector), \
+             patch("rag_v3.query.retrieval_run") as retrieval, patch("rag_v3.query.research") as research:
+            answer = answer_question("What is the ROIC for Aurobindo Pharma using the latest material?",
+                                     db=DATABASE, model="test", show_retrieval=False, on_data=frames.append)
+        retrieval.assert_not_called()
+        research.assert_not_called()
+        self.assertEqual(selector.recipe_calls, 1)
+        self.assertEqual(selector.selections, [set(ROIC_RECIPE["inputs"]), {"pbt"}])
+        self.assertEqual(len(frames[0]), 1)
+        self.assertEqual(answer.count("### Calculated financial analysis"), 1)
+        self.assertNotIn("Not verified", answer)
+        self.assertNotIn("TOTAL EXPENSES", answer)
+        self.assertAlmostEqual(frames[0].iloc[0].base, Decimal("0.0981580833433804"), places=12)
 
     def test_invalid_formula_repaired_and_sources_preserved(self):
         # Reproduce the observed planner failure without assuming we know the
@@ -328,8 +430,9 @@ class RealReportTests(unittest.TestCase):
                                    db=DATABASE, model="test", show_retrieval=False, on_data=frames.append)
         self.assertIn("Calculated financial analysis", text)
         self.assertEqual(len(frames), 1)
-        self.assertEqual(len(frames[0]), 2)
+        self.assertEqual(len(frames[0]), 1)
         self.assertEqual(frames[0].base.notna().sum(), 1)
+        self.assertNotIn("requested value(s) could not be verified", text)
         self.assertIn("calculated from reported inputs", set(frames[0].status))
 
     def test_followup_formula_and_query_routes_to_calculation(self):

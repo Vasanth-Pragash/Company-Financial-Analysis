@@ -64,7 +64,34 @@ def metric_name(label):
     base = re.sub(r"^(?:adjusted|unadjusted|normalized|normalised|restated|standalone|consolidated) ","",name)
     if base in ALIAS_MAP:
         name = base
+    # A model may give both a metric's expansion and its acronym in the same
+    # label. Strip only a redundant acronym (not meaningful qualifiers).
+    words = name.split()
+    if len(words) > 2:
+        expanded = ALIAS_MAP.get(" ".join(words[:-1]))
+        if expanded and ALIAS_MAP.get(words[-1]) == expanded:
+            return expanded
+        if words[-1] == "".join(word[0] for word in words[:-1]):
+            name = " ".join(words[:-1])
     return ALIAS_MAP.get(name,name)
+
+
+def matching_metric(label, names):
+    """Match a model output to a unique metric in this request, not a new registry."""
+    name = metric_name(label)
+    names = list(dict.fromkeys(metric_name(item) for item in names))
+    if name in names:
+        return name
+
+    def expanded_and_short(expanded, short):
+        words = expanded.split()
+        if len(words) > 2 and words[-1] == short:
+            words = words[:-1]
+        return len(words) >= 2 and short == "".join(word[0] for word in words)
+
+    matches = [item for item in names if expanded_and_short(item, name)
+               or expanded_and_short(name, item)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def direction_override(metric, question):

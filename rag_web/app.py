@@ -2,6 +2,9 @@
 import argparse
 import asyncio
 import logging
+from io import BytesIO
+from uuid import uuid4
+from zipfile import BadZipFile, ZipFile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -184,15 +187,57 @@ async def messages(request):
 
 async def add_message(request):
     chat = get_chat(request)
-    data = await read_json(request)
+    upload = None
+    if request.content_type == "multipart/form-data":
+        data = {}
+        workbook = None
+        reader = await request.multipart()
+        async for field in reader:
+            if field.name == "question":
+                raw = bytearray()
+                while not field.at_eof():
+                    raw.extend(await field.read_chunk(size=16384))
+                    if len(raw)>12000*4:
+                        raise web.HTTPBadRequest(text="The question is too long.")
+                data["question"] = raw.decode("utf-8",errors="replace")
+            elif field.name == "workbook" and workbook is None and str(field.filename or "").lower().endswith(".xlsx"):
+                raw = bytearray()
+                while not field.at_eof():
+                    raw.extend(await field.read_chunk(size=65536))
+                    if len(raw)>20*1024*1024:
+                        raise web.HTTPBadRequest(text="Choose an Excel workbook smaller than 20 MB.")
+                try:
+                    with ZipFile(BytesIO(raw)) as archive:
+                        if "xl/workbook.xml" not in archive.namelist() or sum(f.file_size for f in archive.infolist())>150*1024*1024:
+                            raise ValueError("Not a supported workbook.")
+                except (BadZipFile,ValueError):
+                    raise web.HTTPBadRequest(text="Choose a valid .xlsx workbook.")
+                workbook = raw
+            else:
+                raise web.HTTPBadRequest(text="Attach one .xlsx workbook only.")
+        if workbook is None:
+            raise web.HTTPBadRequest(text="Choose an Excel workbook.")
+    else:
+        data = await read_json(request)
+        workbook = None
     question = data.get("question")
     if not isinstance(question,str) or not question.strip() or len(question)>12000:
         raise web.HTTPBadRequest(text="Enter a question of 1–12,000 characters.")
     try:
         # The query planner decides the research strategy from the question.
         # Ignore obsolete mode fields sent by older browser sessions.
-        message_id = request.app[STORE].enqueue(chat["id"],question.strip(),{})
+        settings = {}
+        if workbook is not None:
+            token=uuid4().hex
+            upload=request.app[DATA_DIR]/"uploads"/(token+".xlsx")
+            upload.parent.mkdir(parents=True,exist_ok=True)
+            with upload.open("xb") as stream:
+                stream.write(workbook)
+            settings["workbook_upload"] = token
+        message_id = request.app[STORE].enqueue(chat["id"],question.strip(),settings)
     except (ValueError,LookupError) as error:
+        if upload:
+            upload.unlink(missing_ok=True)
         raise web.HTTPConflict(text=str(error))
     return web.json_response({"id":message_id},status=202)
 

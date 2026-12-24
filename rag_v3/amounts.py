@@ -34,6 +34,8 @@ def number(raw, *, pairs=False):
     negative = s.startswith("(") and s.endswith(")")
     if negative:
         s = s[1:-1].strip()
+        # Percentages on investor slides can enclose the percent sign too.
+        s = re.sub(r"\s*(%|bps?|basis points?|times|x|days)$", "", s).strip()
     s = re.sub(r"^(?:rs\.?|inr|usd|gbp|eur|[₹$£€])\s*", "", s)
     sign = -1 if negative else 1
     if not negative and s.startswith(("-", "+")):

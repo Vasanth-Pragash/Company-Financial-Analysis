@@ -19,10 +19,11 @@ from .comparison import (
 )
 from .calculation import calculation_result
 from .excel import export_excel
+from .statement_export import validated_export
 from .layout_recovery import recover_statement_spreads
 from .lookup import lookup, metric_name
 from .metric_recovery import choose_vision_model, recover_missing_metrics
-from .metrics import defined_ratio
+from .metrics import defined_ratio, matching_metric
 from .query_plan import (
     contains,
     document_periods,
@@ -44,11 +45,11 @@ def collect_documents(plan, db):
     if not plan.companies:
         raise LookupError("No requested company is available in the index. " + " ".join(plan.notes))
     docs = list(read_pages(plan.companies, files=plan.files, pages=plan.page_numbers, db=db))
-    if plan.document_types and not plan.files:
+    if plan.document_types and not plan.files and not (plan.statements and plan.export_requested):
         docs = [p for p in docs if file_type(p) in plan.document_types]
     if not docs:
         raise LookupError("No indexed pages match the requested source type/location.")
-    return recover_statement_spreads(docs,plan.statements) if plan.statements else docs
+    return recover_statement_spreads(docs,plan.statements) if plan.statements and not plan.export_requested else docs
 
 
 def structured(plan, docs, db, include_nonactual=False):
@@ -170,6 +171,29 @@ def structured_context(resolved, company):
                      for r in known.itertuples())
 
 
+def reported_rows_remaining(reported, calculated_frames):
+    """One result per company, metric, period and compatible accounting scope.
+
+    Calculation attempts own their output (including unresolved inputs). Keep
+    distinct verified reported values and unrelated requests; remove only the
+    corresponding failed lookup from the table and UI data.
+    """
+    if reported is None or reported.empty or not calculated_frames:
+        return reported
+    names = reported.metric.tolist()
+    covered = [(row.company, matching_metric(row.metric, names), row.period, row.scope)
+               for frame in calculated_frames for row in frame.itertuples()]
+    keep = []
+    for row in reported.itertuples():
+        replaced = pd.isna(row.base) and any(
+            row.company == company and metric_name(row.metric) == metric
+            and row.period in {period, "Unresolved period"}
+            and (not row.scope or row.scope == "unspecified" or row.scope == scope)
+            for company, metric, period, scope in covered)
+        keep.append(not replaced)
+    return reported.loc[keep].copy()
+
+
 def research(question, retrieved, *, model, context, overflow, progress, vision_model="auto", resolved=None, audit=False, on_audit=None):
     """Map independent focused retrieval results, then synthesize cited subanswers."""
     selections = retrieved["selections"]
@@ -238,7 +262,9 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                  "Distinguish management's stated drivers from analytical hypotheses and explicitly identify missing evidence. Never fill gaps from memory.")
         if broad_research:
             numbered="\n".join(f"{i}. {part}" for i,part in enumerate(subquestions,1))
-            focused = (f"Research {company} independently. Answer every part of the user's question in numbered sections. "
+            instruction = ("Answer only the listed qualitative questions; numerical results are handled separately. "
+                           if resolved is not None else "Answer every part of the user's question in numbered sections. ")
+            focused = (f"Research {company} independently. {instruction}"
                        f"Research objective: {question}\nRequested questions and research angles:\n{numbered}")
             guard += (" Give an analyst's evidence-grounded interpretation, not just an extractive summary. "
                       "For each question give a direct finding, supporting sources, and separately labelled inference/assumptions where useful. "
@@ -250,7 +276,9 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
             facts = company_context[company]
             if facts and len(facts.encode())<context//4:
                 guard += " The verified structured results are " + facts + ". Do not replace these or confuse durations."
-            guard += " Do not repeat the numerical table. Explain causes only where supported; label possible drivers as hypotheses. Any gaps in the structured table remain review-only."
+            guard += (" Answer only the requested qualitative subquestions. The numerical work is already complete or explicitly unresolved. "
+                      "Do not recalculate it, repeat the table, or claim a supplied verified result is missing. "
+                      "Explain causes only where requested and supported; label hypotheses. Unresolved values remain review-only.")
         guard += f" Discuss only {company}; never claim that another company's figures or reports are missing. Separate actual results from guidance and forecast."
         progress(f"Reading {company}: {len(subquestions)} subquestions, {len(selected)} pages")
         answer = ""
@@ -384,7 +412,7 @@ def answer_question(question, company=None, *, files=None, excel=None,
                     annual_only=False, include_nonactual=False, on_data=None,
                     fallback_full_files=1, fallback_full_scan=False, fallback_vision_model="auto",
                     fallback_vision_pages=3,
-                    metric_overrides=None, audit=False, on_audit=None, export_destination=None):
+                    metric_overrides=None, audit=False, on_audit=None, export_destination=None, existing_workbook=None):
     """Answer naturally; on_data receives the same verified tables used in the answer."""
     require_model(llm)
     if overflow not in {"batch","raise"}:
@@ -397,9 +425,13 @@ def answer_question(question, company=None, *, files=None, excel=None,
         progress = lambda *args: None
     start=perf_counter()
     progress("Interpreting question with the local language model")
+    attached_kinds = None
+    if existing_workbook:
+        from .excel import workbook_statement_kinds
+        attached_kinds = workbook_statement_kinds(existing_workbook)
     plan = plan_question(question,company=company,files=files,db=db,metrics=metrics,periods=periods,
                          statements=statements,scope=scope,pages=pages,annual_only=annual_only,
-                         model=model or "qwen3:14b",context=context)
+                         model=model or "qwen3:14b",context=context,workbook_kinds=attached_kinds)
     _, explicit_formulas = defined_ratio(question)
     plan.metric_overrides.update({**explicit_formulas,**{metric_name(name):fields for name,fields in (metric_overrides or {}).items()}})
     if plan.clarification:
@@ -409,7 +441,19 @@ def answer_question(question, company=None, *, files=None, excel=None,
     if explicit_formulas:
         plan.metrics = list(dict.fromkeys([*plan.metrics,*explicit_formulas]))
     explicit_calculation = bool(plan.calculation_request) and not explicit_formulas
-    export_requested = bool(excel or plan.export_requested)
+    export_requested = bool(excel or plan.export_requested or existing_workbook)
+    if existing_workbook and not plan.statements:
+        plan.statements = attached_kinds
+        if not plan.statements:
+            raise LookupError("No identifiable financial statement tabs. Specify the requested statement and company.")
+    if export_requested and plan.statements:
+        # Full-statement exports must not use the permissive metric/evidence exporter.
+        plan.export_requested = True
+        docs = collect_documents(plan, db)
+        output = excel or export_destination or datetime.now().strftime("Financials_%Y%m%d_%H%M%S.xlsx")
+        return validated_export(plan, docs, output, model=model or "qwen3:14b", context=context,
+                                progress=progress, on_audit=on_audit, vision_model=fallback_vision_model,
+                                existing_workbook=existing_workbook)
     for metric in plan.metrics: rule_for(plan,metric)
     final_plan = None
     inputs, formulas = formula_inputs(plan)
@@ -437,7 +481,8 @@ def answer_question(question, company=None, *, files=None, excel=None,
                                on_data=calculated_frames.append,on_audit=on_audit)
 
     def combined_data(reported=None):
-        frames = ([reported] if reported is not None else []) + calculated_frames
+        reported = reported_rows_remaining(reported, calculated_frames)
+        frames = ([reported] if reported is not None and not reported.empty else []) + calculated_frames
         return pd.concat(frames,ignore_index=True) if len(frames)>1 else frames[0] if frames else None
 
     def publish_data(reported=None):
@@ -451,6 +496,14 @@ def answer_question(question, company=None, *, files=None, excel=None,
             return "Derived financial calculations currently support chat and data output, not direct Excel export."
         calculated = calculation_result(plan,docs,**calculation_options)
         if calculated is not None:
+            # The planner may have requested a lookup and a calculation for
+            # the same metric. Treat the calculation as one attempt, including
+            # failures, rather than starting a second formula with new inputs.
+            # The model supplies the output names even if recipe planning fails.
+            attempted = [*plan.calculation_metrics,
+                         *(name for frame in calculated_frames for name in frame.metric)]
+            if not re.search(r"\b(?:reported|as.disclosed|published)\b", question, re.I):
+                plan.metrics = [name for name in plan.metrics if not matching_metric(name, attempted)]
             # A model-planned calculation and ordinary evidence research may
             # both be needed. Preserve the numerical results for the reader
             # rather than returning early and discarding the other requests.
@@ -506,9 +559,9 @@ def answer_question(question, company=None, *, files=None, excel=None,
         # Let the model decide whether unseen/missing metrics are derivable.
         # This is independent of metric aliases, units, or the number of
         # requested measures. Keep reported and calculated values distinct.
-        already_calculated = {metric_name(name) for frame in calculated_frames for name in frame["metric"]}
-        unresolved_metrics = list(dict.fromkeys(name for name in result.loc[result.base.isna(),"metric"]
-                                                if metric_name(name) not in already_calculated))
+        remaining = reported_rows_remaining(result, calculated_frames)
+        unresolved = remaining[remaining.base.isna()]
+        unresolved_metrics = list(dict.fromkeys(unresolved.metric))
         if (final_plan is None and unresolved_metrics
                 and not re.search(r"\b(?:reported|as.disclosed|published)\b",question,re.I)):
             # Restrict fallback to unresolved reported metrics, not all the
@@ -524,8 +577,10 @@ def answer_question(question, company=None, *, files=None, excel=None,
                              + ", ".join(unresolved_metrics)
                              + ". Use a consistent definition for all requested companies and periods; "
                                "return reported if they cannot usefully be derived from financial statements.")
-                fallback_plan = replace(plan,calculation_request=objective,periods=fallback_periods)
-                calculated = calculation_result(fallback_plan,docs,**calculation_options,fallback=True)
+                fallback_plan = replace(plan,calculation_request=objective,periods=fallback_periods,
+                                        calculation_metrics=unresolved_metrics)
+                targets = [(row.company, metric_name(row.metric), row.period) for row in unresolved.itertuples()]
+                calculated = calculation_result(fallback_plan,docs,**calculation_options,fallback=True,targets=targets)
                 if calculated is not None:
                     calculated_answer = "\n\n".join(filter(None,[calculated_answer,calculated]))
         if final_plan is not None:
@@ -536,10 +591,11 @@ def answer_question(question, company=None, *, files=None, excel=None,
         result.attrs["plan"] = plan
         # Tables, numerical ranks and UI charts must all see the final frame.
         resolved = publish_data(result)
-        answer = comparison_markdown(result,plan,audit=audit)
+        reported = reported_rows_remaining(result, calculated_frames)
+        answer = comparison_markdown(reported,plan,audit=audit) if not reported.empty else ""
         if calculated_answer:
-            answer += "\n\n"+calculated_answer
-        missing = result[result.base.isna()]
+            answer = "\n\n".join(filter(None, [answer, calculated_answer]))
+        missing = reported[reported.base.isna()]
         if plan.narrative:
             # The verified table has already answered the value lookups. Read
             # commentary by company and actual analysis period, not another
@@ -549,7 +605,7 @@ def answer_question(question, company=None, *, files=None, excel=None,
             if not jobs:
                 jobs = tasks_for(analysis_plan)
             retrieved = retrieval_run(analysis_plan,docs,tasks=jobs,**options)
-            answer += "\n\n### Analysis of the drivers\n" + research(
+            answer += "\n\n### Supporting analysis\n" + research(
                 question,retrieved,model=model,context=context,overflow=overflow,progress=progress,resolved=resolved,vision_model=fallback_vision_model,audit=audit,on_audit=on_audit)
         elif not missing.empty and gap_retrieval:
             # Don't ask a second, unconstrained model to fill a failed numeric

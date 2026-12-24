@@ -33,8 +33,8 @@ flowchart TD
 
 - **Interpret:** Qwen determines the requested companies, periods, metrics, calculations and research tasks. Every natural-language query requires model interpretation; there is no model-free query fallback.
 - **Retrieve:** Python searches financial records in SQLite and uses keyword and vector search to find relevant pages. Multiple companies or periods can be searched separately. If vector search is unavailable, the engine can still retrieve stored evidence using keywords and financial records.
-- **Calculate:** The model proposes formulas and selects financial inputs rather than relying on a fixed list of supported ratios. Python reads the underlying figures, checks periods, currencies, units and missing values, and evaluates supported arithmetic. Ambiguous formulas should be clarified.
-- **Answer:** The model uses retrieved evidence and calculation results to produce an answer with source references. Calculated values are kept separate from reported data. Excel exports use structured financial evidence.
+- **Calculate:** Recover difficult statement layouts before asking the model to propose formulas and select rows. Python checks accounting labels, periods, currencies, units and missing values, then evaluates arithmetic. Retry only unresolved inputs using the same formula; ambiguous definitions should be clarified.
+- **Answer:** Return one result per requested metric, company and period. A calculated result replaces its failed reported lookup, while its formula and sources remain visible. Run qualitative research only when requested. Failed intermediate attempts remain in the query audit. Metric Excel exports use structured financial evidence. Full-statement exports reopen original filings and require source-cell and accounting reconciliation checks before publication.
 
 The web chat resolves follow-up questions using conversation history and sends them to the same query engine. A single background worker processes requests in sequence to limit competition for GPU memory.
 
@@ -52,7 +52,7 @@ The web chat resolves follow-up questions using conversation history and sends t
 | `rag_v3/retrieval.py`, `reader.py` | Evidence retrieval and model reading |
 | `rag_v3/lookup.py`, `comparison.py`, `calculation.py` | Financial lookup, peer comparisons and calculations |
 | `rag_v3/metric_recovery.py`, `layout_recovery.py` | Recovery of missing financial evidence |
-| `rag_v3/excel.py` | Excel exports and financial checks |
+| `rag_v3/excel.py`, `statement_export.py` | Excel writing, original statement recovery and strict reconciliation |
 | `rag_v3/document_manager.py`, `document_validation.py` | Document identity, inclusion, deletion and re-ingestion |
 | `rag_web/` | Local web server, chat storage, background worker and browser interface |
 | `test/` | Automated regression tests |
@@ -81,6 +81,6 @@ The web chat stores its history in `web_data/conversations.sqlite` and workbooks
 - OCR, extraction and model interpretation can miss or misread evidence. Validation and financial consistency checks reduce errors but do not guarantee accuracy.
 - Citations identify available evidence; they do not prove that every generated claim is correct.
 - General derived-metric calculations currently focus on annual primary statements and supported arithmetic. Not all quarterly, market-data or valuation calculations are supported. Review the selected inputs and formula.
-- Excel and DCF tools can export or stage financial evidence, but do not produce a fully validated automatic valuation.
+- Full-statement exports reject unresolved source, period, unit or accounting checks. They cannot guarantee a report discloses the required statements, and passing automated checks is not a human audit. DCF staging does not produce an automatic valuation.
 - The index is not a complete point-in-time financial database. Pre- and post-earnings research requires publication-date controls to avoid look-ahead bias.
 - The web application is for local, single-machine use. Do not expose it, Ollama or the database directly to the internet. Shared deployment requires authentication, authorization, tenant isolation, monitoring and capacity testing.

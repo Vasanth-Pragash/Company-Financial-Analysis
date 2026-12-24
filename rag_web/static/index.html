@@ -54,6 +54,10 @@
             <label class="sr-only" for="question">Ask a financial research question</label>
             <textarea id="question" rows="2" maxlength="12000" placeholder="Ask a question about your indexed companies…"></textarea>
             <div class="composer-actions">
+              <input id="workbook-file" type="file" accept=".xlsx" class="hidden" aria-label="Existing financial statement workbook">
+              <button id="attach-workbook" type="button" class="attach-workbook">Attach Excel</button>
+              <span id="workbook-name" class="workbook-name"></span>
+              <button id="clear-workbook" class="attach-workbook hidden" type="button" aria-label="Remove attached workbook">Remove</button>
               <span class="composer-hint" id="composer-hint">Enter to send · Shift+Enter for a new line</span>
               <button class="send" id="send" type="submit" aria-label="Send question" title="Send question" disabled>↑</button>
             </div>

@@ -14,6 +14,7 @@ from rag_v3.query_plan import query_periods, period_sort
 from rag_v3.store import DATABASE, ROOT
 from rag_v3.reader import reference
 from rag_v3.query_plan import PlanningError
+from rag_web.context import resolve_question
 from test import model_response, planned_call
 
 
@@ -149,6 +150,51 @@ class QueryRegression(unittest.TestCase):
         self.assertEqual(plan.periods, ["Q1 FY2026"])
         self.assertEqual(plan.metrics, ["nim", "novel efficiency measure"])
         self.assertEqual(plan.metric_overrides["novel efficiency measure"]["unit_kind"], "multiple")
+
+    def test_unknown_statement_tool_does_not_block_open_research(self):
+        question = "Why is Alpha Bank's profitability better and are the reasons sustainable?"
+        response = model_response(["ALPHA"], statements=["profitability_analysis", "sustainability"],
+                                  research_requested=True, research=["Explain recurring profitability drivers and risks"])
+        plan = planned_call(plan_question, question, response, db=self.db)
+        self.assertEqual(plan.statements, [])
+        self.assertTrue(plan.narrative)
+        self.assertIn("unsupported statement tool", " ".join(plan.notes))
+        with patch("rag_v3.query.read_evidence", side_effect=lambda q, docs, **kw:
+                   "Management discusses operating costs. " + reference(docs[0])) as reader:
+            answer = planned_call(answer_question, question, response, db=self.db, show_retrieval=False)
+        reader.assert_called()
+        self.assertIn("operating costs", answer)
+
+    def test_statement_aliases_and_research_without_focused_questions(self):
+        plan = planned_call(plan_question, "Show Alpha Bank's balance sheet",
+                            model_response(["ALPHA"], statements=["Balance sheet"]), db=self.db)
+        self.assertEqual(plan.statements, ["balance_sheet"])
+        question = "Explain Alpha Bank's sustainable profitability"
+        plan = planned_call(plan_question, question,
+                            model_response(["ALPHA"], statements=["financial analysis"], research_requested=True), db=self.db)
+        self.assertEqual(plan.sub_questions, [question])
+        self.assertTrue(plan.narrative)
+        self.assertIn("exceptional items", plan.research_facets[0].query)
+
+    def test_comparative_followup_preserves_omitted_peer(self):
+        history = [
+            {"role":"assistant", "status":"complete", "standalone":"Calculate ROTA and ROIC for BETA in FY2026", "content":"Earlier values"},
+            {"role":"assistant", "status":"complete", "standalone":"Calculate ROTA and ROIC for ALPHA in FY2026", "content":"Earlier values"},
+        ]
+        api = Mock()
+        api.chat.return_value = {"message":{"content":json.dumps({"question":"Why are ROTA and ROIC better for ALPHA in FY2026 and are the reasons sustainable?", "clarification":""})}}
+        question, clarification = resolve_question("Why are ROTA and ROIC better for ALPHA and are the reasons sustainable?", history,
+                                                 db=self.db, model="test", api=api)
+        self.assertFalse(clarification)
+        self.assertIn("BETA", question)
+        self.assertIn("consistent definitions", question)
+        self.assertNotIn("Earlier values", question)
+        api.chat.assert_called_once()
+        # A direct temporal comparison is not an omitted peer reference.
+        api.chat.return_value = {"message":{"content":json.dumps({"question":"Why was ROIC higher this year for ALPHA?", "clarification":""})}}
+        question, _ = resolve_question("Why was ROIC higher this year for ALPHA?", history,
+                                       db=self.db, model="test", api=api)
+        self.assertNotIn("BETA", question)
 
     def test_model_selects_workbook_tool_without_excel_keyword(self):
         path = self.folder / "requested.xlsx"
