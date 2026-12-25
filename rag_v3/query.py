@@ -36,7 +36,8 @@ from .query_plan import (
     question_parts,
 )
 from .reader import citations_in, read_evidence, reference, SYSTEM
-from .research_evidence import brief_markdown, driver_excerpts, research_brief, estimate_tokens, token_batches
+from .research_evidence import (brief_markdown, driver_excerpts, research_brief, estimate_tokens, token_batches,
+                               research_series, research_table_markdown)
 from .retrieval import local_reranker, Retriever, tasks_for
 from .store import DATABASE, pages as read_pages
 
@@ -243,7 +244,7 @@ def comparison_notes(notes, *, api, model, context, budget, progress):
     return groups[0] if groups else ""
 
 
-def research(question, retrieved, *, model, context, overflow, progress, vision_model="auto", resolved=None, audit=False, on_audit=None):
+def research(question, retrieved, *, model, context, overflow, progress, vision_model="auto", resolved=None, audit=False, on_audit=None, on_data=None):
     """Map independent focused retrieval results, then synthesize cited subanswers."""
     selections = retrieved["selections"]
     docs = unique_pages(selections)
@@ -282,6 +283,23 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
     for selection in selections:
         if selection["pages"]:
             grouped[selection["task"].company].append(selection)
+    # The model chooses relevant native row IDs; Python supplies the numbers,
+    # calculations, citations and chart data shared by web and notebook users.
+    tables={}
+    for company,group in grouped.items():
+        try:
+            frame=research_series(question,company,group,plan,model=model or "qwen3:14b",context=context,
+                                  progress=progress,on_audit=on_audit)
+        except Exception as error:
+            progress(f"Numerical research unavailable ({type(error).__name__}); continuing with original source reading.")
+            if on_audit is not None:
+                on_audit(f"### {company}: numerical research\n{type(error).__name__}: {str(error)[:200]}")
+            continue
+        if not frame.empty:
+            tables[company]=research_table_markdown(frame)
+            verified_refs[company].update(citations_in(tables[company]))
+            if on_data is not None:
+                on_data(frame)
     notes = []
     # Keep the focused question list itself within context, as well as the
     # source pages. Wide multi-year research may need several map calls per
@@ -304,6 +322,16 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
             work.append((company,batch))
     for company, group in work:
         selected = unique_pages(group)
+        if company in tables:
+            # Skip the pages already represented by the verified table only
+            # when they were not also retrieved for commentary. Keep other
+            # table-search results: they may disclose product details or
+            # explanatory footnotes that are not in the selected series.
+            table_refs=citations_in(tables[company])
+            narrative_ids={p["page_id"] for p in unique_pages([s for s in group if not s["task"].table])}
+            remaining=[p for p in selected if p["page_id"] in narrative_ids or reference(p) not in table_refs]
+            if remaining:
+                selected=remaining
         subquestions = list(dict.fromkeys(s["task"].facet or s["task"].question.split(". Research objective:",1)[0] for s in group))
         local_questions = [local_objective(q,plan) for q in subquestions]
         targets = list(dict.fromkeys(s["task"].period for s in group if s["task"].period))
@@ -318,20 +346,26 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                  "Distinguish management's stated drivers from analytical hypotheses and explicitly identify missing evidence. Never fill gaps from memory.")
         if broad_research:
             numbered="\n".join(f"{i}. {part}" for i,part in enumerate(local_questions,1))
-            instruction = ("Address the research questions; separately provided numerical results need not be repeated. "
-                           if resolved is not None else "Answer every part of the user's question in numbered sections. ")
+            instruction = "Address all material parts of the user's question in one concise analytical brief. "
             focused = (f"Research {company} independently. {instruction}"
                        f"Research objective: {local_objective(question,plan)}\n"
                        f"Reporting periods to investigate: {time_scope}\nRequested evidence objectives:\n{numbered}")
             guard += (" Give an analyst's evidence-grounded interpretation, not just an extractive summary. "
-                      "For each question give a direct finding, supporting sources, and separately labelled inference/assumptions where useful. "
+                      "Lead with the conclusion, then one compact table or a few short bullets for material changes and drivers. Do not use the evidence objectives as repetitive output headings. "
+                      "Respect the requested economic dimension. Product/service mix is not geographic segmentation; geography can explain a change but must not replace the requested categories. "
                       "For changes over time, present a concise period-by-period table when comparable values exist. Keep the actual source labels and units; "
                       "explicitly address each requested period, including gaps; do not replace the requested series with only the latest observation. "
                       "distinguish amounts, shares, changes, overlapping categories and their denominators. Do not equate a portfolio share with profitability. "
                       "Use reported shares where available; simple derived shares or growth rates require explicit compatible inputs, formula and citations, and must be labelled calculated. "
                       "Use appropriate industry economics and observable return proxies when the requested return measure is not disclosed or not comparable. Explain the proxy, not a fictitious ROIC. "
+                      "Assess organic growth by distinguishing internal expansion/volume/mix from acquisitions, FX and transient effects. Assess profitability using reported profit or margins, not sales growth. "
+                      "Assess sustainability using actual recurring drivers, capacity utilisation, pricing, competition and relevant risks; clearly separate management expectations from actual outcomes. "
                       "Discuss future prospects only as conditional analysis grounded in reported performance, capital needs, risks and management commentary. "
                       "Identify the specific missing company-period or metric, and continue with all available evidence. Never treat unrelated or earlier data as the requested quarter.")
+        if company in tables:
+            guard += ("\nA source-backed numerical table will be displayed separately. Use it as the authoritative reported series and do NOT reproduce it or re-list every figure. "
+                      "Explain the meaningful changes and their implications, citing underlying reports; never infer a missing product profit or sales value. "
+                      "If separate figures for another requested category are not recovered, say so rather than claiming the category does not exist or treating a geographic segment as a product.\n"+tables[company].replace("\\|","|"))
         if resolved is not None:
             facts = company_context[company]
             if facts and len(facts.encode())<context//4:
@@ -348,12 +382,6 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                                    context=context,overflow=overflow,progress=progress,
                                    task_suffix=guard,research_mode=broad_research,on_audit=on_audit)
             if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
-                progress(f"{company}: retrying reading with strict company scope and citation requirements.")
-                answer = read_evidence(focused,selected,vision=vision,model=reader_model,
-                                       context=context,overflow=overflow,progress=progress,
-                                       task_suffix=guard+" Use ONLY exact supplied [company | file | location] labels. Do not discuss any peer, even to state its data is missing.",
-                                       research_mode=broad_research,on_audit=on_audit)
-            if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
                 reason = "Model response lacked valid company-scoped citations."
                 answer = ""
         except Exception as error:
@@ -365,12 +393,15 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
         # A cited, partial answer is still useful. A disclosure gap in one
         # period or metric must never erase the remaining evidence.
         denied_evidence = not citations_in(answer) and bool(re.search(r"\bno (?:direct |supporting |relevant )?evidence\b",answer,re.I))
-        if not answer or "Partial model reading:" in answer or denied_evidence:
+        if not answer or denied_evidence:
             # A failed model call is not a finding of absent evidence. A
             # deterministic excerpt from a contemporary verified source remains
             # useful even when generation is unavailable or length-limited.
             if broad_research:
-                sections,_=research_brief(group,plan.research_facets,company,reference)
+                # Never duplicate a verified numeric table or surface the raw
+                # map-stage model notes in the client-facing fallback.
+                facets=[f for f in plan.research_facets if not (company in tables and f.table)]
+                sections,_=research_brief(group,facets,company,reference)
                 excerpts=brief_markdown(sections) if any(evidence for _,evidence in sections) else ""
                 if resolved is not None:
                     drivers=driver_excerpts(company,selected,plan.metrics,plan.periods,resolved)
@@ -394,7 +425,10 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
             # An otherwise grounded answer is retained. Only genuinely omitted
             # explicit facets get a focused second reading, not a full rerun.
             explicit_parts=set(question_parts(question))
-            expected=[f for f in plan.research_facets if f.question in subquestions and (f.model_search or f.question in explicit_parts)]
+            # Model-directed evidence searches are not mandatory answer
+            # headings. Avoid another expensive read merely because the
+            # synthesized brief uses different wording or structure.
+            expected=[f for f in plan.research_facets if f.question in subquestions and not f.model_search and f.question in explicit_parts]
             outstanding=missing_facets(answer,expected)
             if outstanding:
                 gaps=[s for s in group if s["task"].facet in {f.question for f in outstanding}]
@@ -415,6 +449,8 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                     sections,_=research_brief(gaps,outstanding,company,reference)
                     extra=brief_markdown(sections)
                 answer += "\n\n### Additional requested research\n"+extra
+        if company in tables and not answer:
+            answer="The reported figures are available, but a reliable analytical conclusion could not be generated."
         notes.append((company,answer))
     for company in plan.companies:
         if company not in grouped:
@@ -426,8 +462,10 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
         # Never replace a successful company analysis with a lossy synthesis.
         from .reader import client
         facts = "\n".join(f"{c}: {company_context[c]}" for c in plan.companies) if resolved is not None else ""
+        if tables:
+            facts += "\n"+"\n".join(tables.values()).replace("\\|","|")
         final = "\n\n".join(f"### {name}\n{note}" for name,note in notes)
-        note_refs = set().union(*(citations_in(note) for _,note in notes))
+        note_refs = set().union(*(citations_in(note) for _,note in notes)) | citations_in(facts)
         evidenced = {p["company"] for p in docs if reference(p) in note_refs}
         budget = context-4096-estimate_tokens(question+facts+SYSTEM)
         if budget>=1200 and evidenced:
@@ -443,11 +481,18 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                 cited_companies = {p["company"] for p in docs if reference(p) in refs}
                 if (response.get("done_reason")!="length" and refs and refs<=note_refs
                         and evidenced<=cited_companies):
-                    final += "\n\n### Commonalities and differences\n"+candidate
+                    if any(f.model_search for f in plan.research_facets):
+                        if on_audit is not None:
+                            on_audit("### Individual company readings\n"+final)
+                        final="### Comparative assessment\n"+candidate
+                    else:
+                        final += "\n\n### Commonalities and differences\n"+candidate
             except Exception as error:
                 progress(f"Synthesis unavailable ({type(error).__name__}); preserving all subanswers.")
-        if "### Commonalities and differences" not in final and len(plan.companies)>1:
+        if "### Commonalities and differences" not in final and "### Comparative assessment" not in final and len(plan.companies)>1:
             final += "\n\nA fully grounded cross-company synthesis was not completed; the individual evidence above remains available."
+    if tables:
+        final="\n\n".join([*tables.values(),final])
     if on_audit is not None:
         on_audit(f"### Research reading time\n{perf_counter()-research_started:.1f}s (including fallback and synthesis).")
     return (final + ("\n\n"+image_note if image_note else "")
@@ -656,7 +701,7 @@ def answer_question(question, company=None, *, files=None, excel=None,
                 jobs = tasks_for(analysis_plan)
             retrieved = retrieval_run(analysis_plan,docs,tasks=jobs,**options)
             answer += "\n\n### Supporting analysis\n" + research(
-                question,retrieved,model=model,context=context,overflow=overflow,progress=progress,resolved=resolved,vision_model=fallback_vision_model,audit=audit,on_audit=on_audit)
+                question,retrieved,model=model,context=context,overflow=overflow,progress=progress,resolved=resolved,vision_model=fallback_vision_model,audit=audit,on_audit=on_audit,on_data=on_data)
         elif not missing.empty and gap_retrieval:
             # Don't ask a second, unconstrained model to fill a failed numeric
             # gap in prose. That can contradict the verified table and chart.
@@ -698,7 +743,7 @@ def answer_question(question, company=None, *, files=None, excel=None,
             research_plan = replace(plan,periods=inferred_periods)
     retrieved = retrieval_run(research_plan,docs,**options)
     answer = research(question,retrieved,model=model,context=context,overflow=overflow,progress=progress,
-                      vision_model=fallback_vision_model,resolved=resolved,audit=audit,on_audit=on_audit)
+                      vision_model=fallback_vision_model,resolved=resolved,audit=audit,on_audit=on_audit,on_data=on_data)
     if calculated_answer:
         answer = calculated_answer+"\n\n### Supporting research\n"+answer
     if not data.empty and audit:

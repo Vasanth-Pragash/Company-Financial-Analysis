@@ -2,17 +2,20 @@
 import json
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from rag_v3 import answer_question, ingest, inspect_retrieval, plan_question
 from rag_v3.query import retrieval_run, research
-from rag_v3.reader import compact_evidence, reference
-from rag_v3.research_evidence import business_breakdown, estimate_tokens, token_batches
+from rag_v3.reader import compact_evidence, reference, read_evidence, ResearchSynthesisError
+from rag_v3.research_evidence import (business_breakdown, estimate_tokens, token_batches,
+                                      research_series, research_table_markdown, series_candidates, share_observation)
 from rag_v3.retrieval import tasks_for
-from rag_v3.store import DATABASE, ROOT
+from rag_v3.store import DATABASE, ROOT, digest
 from rag_v3.query_plan import PlanningError, document_periods, search_periods
 from test import model_response, planned_call
+from rag_web.presentation import build_charts
 
 
 QUESTION = ("What are the alpha drivers for the Aurobindo pharma company?\n"
@@ -155,6 +158,55 @@ class OpenResearchTests(unittest.TestCase):
         page["reporting_period"] = "Q2 FY2026"
         self.assertEqual(search_periods(page), ["Q2 FY2026"])
 
+    def test_series_candidates_reject_unverified_and_conflicting_values(self):
+        def fact(label, value, **extra):
+            return dict(dict(label=label,period="Q1 FY2026",scope="consolidated",unit="INR crore",status="parsed",
+                             raw=str(value),reported=str(value),base=str(value*10_000_000),multiplier="10000000"),**extra)
+        page={"source":"report.pdf","heading":"Manufactured products","page_id":1,
+              "facts":json.dumps([fact("Machinery",10),fact("Machinery",11),fact("Services",20),
+                                  fact("Review only",5,origin="semantic"),fact("Bad cell",7,raw="9")])}
+        candidates=series_candidates([page],["Q1 FY2026"])
+        self.assertEqual([c["label"] for c in candidates],["Services"])
+
+    def test_share_requires_matching_source_column(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"source.txt"
+            path.write_text("Original table")
+            page=dict(company="OMEGA",source="source.txt",location="p. 1",page_id=1,page=1,
+                      path=str(path),digest=digest(path),reporting_period="Q1 FY2026")
+            date="Q1 FY2026"
+            fact=dict(header_line=1,column=2,period=date,unit="INR crore",scope="consolidated")
+            numerator=dict(page=page,fact=fact,base=Decimal(30),reported=Decimal(30))
+            total=dict(page=page,fact=dict(fact,column=3),base=Decimal(100),reported=Decimal(100))
+            row=dict(source="source.txt",location="p. 1",table_group="Products")
+            denominator=dict(label="Total revenue",cells={date:[total]})
+            self.assertIsNone(share_observation(row,[numerator],denominator,date,{})["reported"])
+            total["fact"]["column"]=2
+            self.assertEqual(share_observation(row,[numerator],denominator,date,{})["reported"],Decimal(30))
+
+    @patch("rag_v3.reader.client")
+    def test_failed_research_synthesis_does_not_return_intermediate_drafts(self, factory):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"source.txt"
+            path.write_text("Original text")
+            docs=[dict(company="OMEGA",source="source.txt",location=f"p. {i}",page=i,path=str(path),
+                       digest=digest(path),body="Discussion of machinery production and operating margins. "*120,
+                       facts="[]",markdown="",semantic_summary="",warning="",semantic_status="native") for i in (1,2)]
+            api=factory.return_value
+            api.show.return_value={}
+            def respond(**kwargs):
+                prompt=kwargs["messages"][1]["content"]
+                if "This is evidence extraction" in prompt:
+                    cited=next(reference(p) for p in docs if reference(p) in prompt)
+                    return {"message":{"content":"- Intermediate fact about production. "+cited}}
+                raise RuntimeError("Simulated synthesis failure")
+            api.chat.side_effect=respond
+            audit=[]
+            with self.assertRaises(ResearchSynthesisError):
+                read_evidence("How did production evolve?",docs,context=8192,research_mode=True,
+                              progress=lambda *_:None,on_audit=audit.append)
+            self.assertTrue(any("Intermediate source notes" in detail and "Intermediate fact" in detail for detail in audit))
+
     @patch("rag_v3.reader.client")
     @patch("rag_v3.query.read_evidence")
     def test_partial_comparison_keeps_unavailable_company_and_synthesizes(self, reader, client):
@@ -225,6 +277,47 @@ class ActualBankPortfolioResearch(unittest.TestCase):
 
 @unittest.skipUnless(DATABASE.exists() and (ROOT/"AUROPHARMA_documents").exists(),"Local Aurobindo index required")
 class ActualAurobindoResearch(unittest.TestCase):
+    def test_actual_product_portfolio_uses_source_rows_and_chart_not_geography(self):
+        question=("How has the product portfolio evolved for Auropharma from Q1 - Q4 2026? "
+                  "Are these changes organic, sustainable and profitable? Or is it due to one off occurrences happening throughout the year?")
+        response=model_response(["AUROPHARMA"],research_requested=True,research_searches=[
+            {"question":"How did product revenue mix change in FY2026?",
+             "query":"consolidated business performance product revenue formulations generic API biosimilar CDMO total revenue",
+             "table":"Product and service revenue by business type, not geography"},
+            {"question":"What explains recurring growth and profitability in FY2026?",
+             "query":"organic volume growth product launch acquisition foreign exchange transient sales profitability EBITDA margin guidance"},
+        ])
+        result=planned_call(inspect_retrieval,question,response,db=DATABASE,top_k=5,progress=lambda *_:None)
+        plan=result["plan"]
+        self.assertEqual(len(result["selections"]),8)
+        self.assertEqual(set(s["task"].period for s in result["selections"]),set(plan.periods))
+        # Simulate the model selecting IDs, not financial values or new labels.
+        api=Mock()
+        def choose(**kwargs):
+            payload=kwargs["messages"][1]["content"].split("Candidate rows:\n")[1]
+            candidates=[json.loads(line) for line in payload.splitlines()]
+            ids={c["label"]:c["id"] for c in candidates}
+            return {"message":{"content":json.dumps({"groups":[{"title":"Product revenue",
+                     "series_ids":[ids["Total Formulations"],ids["Total API"],"invented-id"],
+                     "denominator_id":ids["Revenue from operations"]}]})}}
+        api.chat.side_effect=choose
+        frame=research_series(question,"AUROPHARMA",result["selections"],plan,model="test",context=16384,
+                              progress=lambda *_:None,api=api)
+        actual=frame[frame.basis=="reported"]
+        self.assertEqual(actual[actual.metric=="Total Formulations"].reported.tolist(),list(map(Decimal,[6953,7325,7683,7646])))
+        self.assertEqual(actual[actual.metric=="Total API"].reported.tolist(),list(map(Decimal,[916,961,963,1208])))
+        self.assertEqual(actual[actual.metric=="Revenue from operations"].reported.tolist(),list(map(Decimal,[7868,8286,8646,8853])))
+        table=research_table_markdown(frame)
+        self.assertIn("7,646",table)
+        self.assertIn("Aurobindo Pharma Investor Presentation Q4 FY26.pdf",table)
+        self.assertNotIn("Europe",table)
+        self.assertNotIn("USA",table)
+        chart=build_charts(frame)[0]
+        self.assertEqual(chart["unit"],"%")
+        self.assertEqual([s["name"] for s in chart["series"]],["Total Formulations","Total API"])
+        self.assertAlmostEqual(chart["series"][0]["values"][0],6953/7868*100)
+        self.assertAlmostEqual(chart["series"][1]["values"][-1],1208/8853*100)
+
     def test_actual_question_offline(self):
         result = planned_call(inspect_retrieval,QUESTION,model_response(["AUROPHARMA"],research=QUESTION.splitlines()),db=DATABASE,
                                    top_k=8, progress=lambda *_:None)

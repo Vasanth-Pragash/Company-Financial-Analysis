@@ -18,6 +18,7 @@ class ResearchFacet:
     question: str
     query: str
     model_search: bool = False
+    table: str = ""  # Model's description of the requested numerical breakdown, if any.
 
 
 def question_parts(question):
@@ -371,7 +372,7 @@ def interpret_question(question, registry, *, model, api, context, filters):
               "calculation_metrics (names of the requested calculation outputs; use the same names consistently throughout the plan), "
               "research_requested (true only when the user's actual question requests narrative interpretation, drivers, qualitative comparison or source reading), "
               "research_questions (focused questions for that requested qualitative work, otherwise empty), "
-              "research_searches (list of objects with question and query, otherwise empty; each question is a self-contained, company-neutral evidence objective and query is a short, focused search phrase using likely industry-specific terminology), "
+              "research_searches (list of objects with question, query, and table; each question is a self-contained, company-neutral evidence objective, query is a short focused search phrase with industry-specific terminology, table is a concise description of the exact quantitative dimension and measure sought, or empty if commentary only), "
               "statements (list of balance_sheet, income_statement, cash_flow only when the actual statements are requested), "
               "periods (explicit fiscal periods only, such as FY2026 or Q2 FY2026; empty for latest or relative dates), "
               "scope (standalone, consolidated, or empty), document_types (annual report, presentation, transcript, results, or empty), "
@@ -390,6 +391,12 @@ def interpret_question(question, registry, *, model, api, context, filters):
               "Use both calculation and research_questions if useful; open-ended questions can require supporting calculations, not merely text retrieval. "
               "For open-ended research, translate the user's colloquial concepts into the actual economic and accounting disclosures of the named industry. "
               "For example, a lender's product portfolio may mean borrower segments and lending products as shares of total advances, not a list of digital offerings; a manufacturer's portfolio may mean product sales, volumes or production lines. "
+              "Distinguish the user's requested analytical dimension from other dimensions that happen to be disclosed: product/service categories are not geographic markets, distribution channels or customer regions. "
+              "For a pharmaceutical manufacturer, product/service categories may include formulations, APIs, generics, specialty, biosimilars or contract development/manufacturing; geographical revenue can explain a driver but is not the requested product mix. "
+              "Use these examples only to understand the ask; do not assume any particular company reports these labels, or that categories are mutually exclusive. "
+              "For a portfolio or time-series trend, provide a nonempty table objective with the desired dimension, measure, and relevant product/business terms. Search for actual disclosed categories and totals, not only commentary. "
+              "Combine closely related qualitative questions into focused searches (e.g., recurring versus temporary drivers and profitability); avoid redundant searches. "
+              "Separate organic volume/price/new product growth from acquired revenue, currency translation and one-off or transient effects. Distinguish actual margins/profit from management guidance; revenue growth alone does not prove profitability or sustainability. "
               "Generate separate, concrete research_searches for each materially different evidence need, using likely report headings, table labels, denominators, and management commentary terms. "
               "Do not simply repeat the user's question in query; avoid generic words, peer names, dates, and long synonym dumps. "
               "For a time-series mix question seek actual breakdown amounts, comparable totals, reported shares and changes for each requested period. "
@@ -561,7 +568,9 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
     searches = []
     for item in data.get("research_searches") or []:
         if isinstance(item, dict) and all(isinstance(item.get(key), str) and item[key].strip() for key in ("question", "query")):
-            searches.append(ResearchFacet(item["question"].strip(), item["query"].strip(), True))
+            table = item.get("table", "")
+            searches.append(ResearchFacet(item["question"].strip(), item["query"].strip(), True,
+                                          table.strip() if isinstance(table,str) else ""))
     searches = list(dict.fromkeys(searches))
     if data.get("research_requested") is False and (dynamic_metrics or calculation or requested_statements):
         research = []

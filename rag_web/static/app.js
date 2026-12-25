@@ -205,7 +205,7 @@ function formatNumber(value) {
 function renderChart(chart) {
   const card=el("section","chart-card"), area=el("div","chart-area");
   card.append(el("h3","chart-title",chart.title),el("p","chart-unit",chart.unit+" · "+chart.scope+" scope"));
-  const canvas=el("canvas"); canvas.setAttribute("role","img"); canvas.setAttribute("aria-label",chart.title+" in "+chart.unit+" by company and period. Exact values appear below.");
+  const canvas=el("canvas"); canvas.setAttribute("role","img"); canvas.setAttribute("aria-label",chart.title+" in "+chart.unit+" by series and period. Exact values appear below.");
   area.append(canvas); card.append(area); canvas.chart=chart;
   const legend=el("div","chart-legend");
   chart.series.forEach((series,i)=>{

@@ -75,6 +75,8 @@ def build_charts(frame):
     """Use only compatible source-backed cells; never interpolate missing points."""
     if frame.empty or not {"base","period","company","unit","status"} <= set(frame):
         return []
+    if frame.attrs.get("research_series"):
+        return research_charts(frame)
     groups = defaultdict(list)
     missing = defaultdict(set)
     qualifications = defaultdict(set)
@@ -133,6 +135,37 @@ def build_charts(frame):
                                   "notes":["; ".join(sorted(qualifications[metric,company,p])) for p in periods]}
                                  for company in companies],
                        "scope":next(iter(known_scopes)) if len(scopes)==1 and known_scopes else "unspecified" if not known_scopes else "partly unspecified", "type":"line" if len(periods)>1 else "bar"})
+    return charts
+
+
+def research_charts(frame):
+    """Compare model-selected source categories using the native display unit."""
+    charts=[]
+    chartable=frame[frame.chart_group.fillna("")!=""]
+    for title,group in chartable.groupby("chart_group",sort=False):
+        if len(set(group.unit))!=1 or len(set(group.scope))!=1:
+            continue
+        dates=sorted(set(group.period),key=period_sort)
+        series=[]
+        for metric,rows in group.groupby("metric",sort=False):
+            points,notes=[],[]
+            for date in dates:
+                candidates=rows[(rows.period==date)&(rows.status=="parsed")&rows.reported.notna()]
+                values={float(v) for v in candidates.reported if math.isfinite(float(v))}
+                if len(values)==1:
+                    row=candidates.iloc[0]
+                    points.append(next(iter(values)))
+                    source=f"{row.source}, {row.location}"
+                    notes.append("; ".join(filter(None,[str(row.qualification or ""),source])))
+                else:
+                    points.append(None)
+                    notes.append("")
+            if any(point is not None for point in points):
+                series.append(dict(name=metric,values=points,notes=notes))
+        if sum(v is not None for s in series for v in s["values"])<2:
+            continue
+        charts.append(dict(title=title,unit=group.unit.iloc[0],scope=group.scope.iloc[0],periods=dates,
+                           series=series,type="line" if len(dates)>1 else "bar"))
     return charts
 
 

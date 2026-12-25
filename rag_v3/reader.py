@@ -28,6 +28,9 @@ RESEARCH_GUIDANCE = ("For open-ended research, distinguish reported facts and ma
     "You may form evidence-grounded, explicitly labelled hypotheses, directional valuation implications and conditional scenarios, "
     "but do not invent company facts, market prices, segment profits, forecast values or unsupported causal relationships. "
     "Distinguish quantities, amounts, shares, profit, returns and growth rates; a business mix is not a profit mix. "
+    "Stay with the requested dimension (product, service, customer type, geography, or another dimension); do not substitute one for another. "
+    "Revenue growth alone is not proof of profitability or organic growth. Separate acquisitions, currency effects, temporary sales, pricing, volumes, launches and exceptional costs where supported. "
+    "Treat management forecasts, expected margins and future capacity as guidance, not achieved results. "
     "Do not combine overlapping categories or incompatible reporting periods, units or denominators. "
     "Explain what additional data would be needed to verify unresolved assumptions.")
 
@@ -37,7 +40,7 @@ def reference(page):
 
 
 def citations_in(text):
-    return set(re.findall(r"\[[^\[\]\n]+\s\|\s[^\[\]\n]+\s\|\s[^\[\]\n]+\]",text))
+    return set(re.findall(r"\[[^\[\]\n]+\s\|\s[^\[\]\n]+\s\|\s[^\[\]\n]+\]",text.replace("\\|","|")))
 
 
 def evidence(page):
@@ -89,6 +92,22 @@ def compact_evidence(page):
 
 class ContextPressure(RuntimeError):
     """Prompt accounting indicates that a smaller input is needed."""
+
+
+class ResearchSynthesisError(RuntimeError):
+    """Successful source notes could not be converted to a reader-facing answer."""
+
+
+def cited_notes(text, allowed):
+    """Keep source-bound evidence lines only, rather than raw model drafts."""
+    if text.strip(" .").upper()=="NONE":
+        return ""
+    lines=[]
+    for line in text.splitlines():
+        refs=citations_in(line)
+        if refs and refs<=allowed and any(ch.isalpha() for ch in re.sub(r"\[[^\[\]\n]+\]","",line)):
+            lines.append(line.strip())
+    return "\n".join(dict.fromkeys(lines))
 
 
 def batches(items, budget):
@@ -216,7 +235,12 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
     if len(jobs) == 1:
         text, page = jobs[0]
         try:
-            result=generate(text, "Answer with citations.", page_image(page) if page else None,limit=2048)
+            result=generate(text, "Answer with citations. Lead with the conclusion, use a concise table or short bullets where useful. Do not repeat evidence or headings.", page_image(page) if page else None,limit=1200 if research_mode else 2048)
+            if research_mode:
+                allowed={reference(p) for p in docs}|citations_in(task_suffix)
+                refs=citations_in(result)
+                if not refs or not refs<=allowed:
+                    raise ResearchSynthesisError("The model used unsupported or missing citations.")
             report_stats()
             return result
         except ContextPressure:
@@ -234,12 +258,17 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
             "For a breakdown keep the total and categories together; preserve different categories even when their names are unfamiliar. "
             "Save interpretation and ranking for final synthesis. Do not state that facts, periods or companies lack evidence because they are absent from this batch. "
             "Return NONE if the entire batch is irrelevant.")
+    if research_mode:
+        task += (" Use compact, independent evidence bullets, one material fact or driver per line ending in its exact citation. "
+                 "Do not write a response to each research question, headings, repeated tables, conclusions or extra prose. "
+                 "Exclude unrelated segment dimensions and duplicate figures already in a supplied verified table. "
+                 "Keep source-supported recurring drivers, acquisitions, exceptional items, margins and actual-versus-guidance distinctions only when relevant to the question.")
     notes = []
     failures = []
     for i, (text, page) in enumerate(jobs, 1):
         progress(f"Reading {i}/{len(jobs)}")
         try:
-            result = generate(text, task, page_image(page) if page else None, limit=1536)
+            result = generate(text, task, page_image(page) if page else None, limit=768 if research_mode else 1536)
         except ContextPressure:
             # Repack only the overloaded batch by its original citation labels.
             labelled=re.split(r"(?m)^(\[[^\]\n]+\s\|\s[^\]\n]+\s\|\s[^\]\n]+\])\n",text)
@@ -248,7 +277,7 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
             recovered=[]
             try:
                 for smaller in batches(inputs,strict):
-                    recovered.append(generate(smaller,task,limit=1536))
+                    recovered.append(generate(smaller,task,limit=768 if research_mode else 1536))
             except Exception as error:
                 failures.append(type(error).__name__)
             result="\n".join(x for x in recovered if x.strip(" .").upper()!="NONE") or "NONE"
@@ -258,7 +287,13 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
             progress(f"Evidence batch {i} failed ({type(error).__name__}); preserving other batches.")
             continue
         if result.strip(" .").upper() != "NONE":
-            notes.append((text if page else "Source notes", result))
+            if research_mode:
+                # Never pass a fabricated source reference or an uncited
+                # intermediate answer through to the final synthesis.
+                allowed = ({reference(page)} if page else citations_in(text)) & {reference(p) for p in docs}
+                result=cited_notes(result,allowed)
+            if result:
+                notes.append((text if page else "Source notes", result))
     if not notes:
         report_stats()
         if failures:
@@ -273,10 +308,22 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
         groups = list(pack(notes, budget))
         try:
             if len(groups) == 1:
-                result = generate(groups[0], "Produce the final analysis from these notes. Retain original citations, material period-by-period figures and supporting evidence, addressing every explicit question. "
-                                  "Explain gaps and differences in definitions, give supported interpretation and distinguish calculated values from reported values.",limit=2048)
+                instruction = ("Produce the final analysis from these notes. Retain original citations, material period-by-period figures and supporting evidence, addressing every explicit question. "
+                               "Explain gaps and differences in definitions, give supported interpretation and distinguish calculated values from reported values.")
+                if research_mode:
+                    instruction += (" Write a concise client-ready analyst brief: answer the question upfront, then a short table or focused bullets for material developments, drivers and caveats. "
+                                    "Do not repeat a verified table already supplied, reproduce intermediate notes or add unrelated financial metrics. "
+                                    "Aim for a few hundred words, extending only when necessary for the requested scope. Cite claims once per relevant paragraph or table row.")
+                result = generate(groups[0],instruction,limit=1200 if research_mode else 2048)
                 refs = citations_in(result)
-                if evidence_refs and (not refs<=set().union(*evidence_refs) or (not research_mode and any(not refs&batch_refs for batch_refs in evidence_refs))):
+                allowed=set().union(*evidence_refs)|citations_in(task_suffix)
+                if research_mode and (not refs or not refs<=allowed):
+                    # Repair using the compact notes, never reread the reports.
+                    result=generate(groups[0],instruction+" Use ONLY the exact citation labels in these notes or the supplied verified table; otherwise omit the claim.",limit=1200)
+                    refs=citations_in(result)
+                    if not refs or not refs<=allowed:
+                        raise ResearchSynthesisError("Final analysis lacked valid source citations.")
+                elif not research_mode and evidence_refs and (not refs<=allowed or any(not refs&batch_refs for batch_refs in evidence_refs)):
                     raise RuntimeError("Synthesis lost or changed citations from an evidence batch.")
                 if research_mode and on_audit is not None and evidence_refs and any(not refs&batch_refs for batch_refs in evidence_refs):
                     on_audit("### Additional source notes\n"+"\n\n".join(note for _,note in original_notes))
@@ -284,8 +331,23 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
                 return result + coverage
             if len(groups) >= len(notes):
                 raise RuntimeError("Notes cannot be combined within the context budget.")
-            notes = [("Combined notes", generate(group, task, limit=512)) for group in groups]
+            if research_mode:
+                condensed=[]
+                for group in groups:
+                    summary=generate(group,"Condense these evidence notes, merging duplicate claims and retaining distinct material facts, periods and exact citations. Output only short cited bullets; do not answer the question yet.",limit=1024)
+                    summary=cited_notes(summary,citations_in(group))
+                    if summary:
+                        condensed.append(("Combined notes",summary))
+                if not condensed:
+                    raise ResearchSynthesisError("No source-bound condensed notes.")
+                notes=condensed
+            else:
+                notes = [("Combined notes", generate(group, task, limit=512)) for group in groups]
         except Exception as error:
             progress(f"Source-note synthesis failed ({type(error).__name__}); retaining successful source notes.")
             report_stats()
+            if research_mode:
+                if on_audit is not None:
+                    on_audit("### Intermediate source notes (not a completed answer)\n"+"\n\n".join(note for _,note in original_notes))
+                raise ResearchSynthesisError("Source analysis could not be synthesized; retained evidence remains available in the query audit.") from error
             return "\n\n".join(note for _,note in original_notes) + coverage

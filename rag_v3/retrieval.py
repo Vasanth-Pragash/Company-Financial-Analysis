@@ -26,6 +26,7 @@ class RetrievalTask:
     purpose: str = "value"
     facet: str = ""
     model_search: bool = False
+    table: str = ""
 
 
 def tasks_for(plan, missing=None):
@@ -58,9 +59,13 @@ def tasks_for(plan, missing=None):
             # One independent search per user question, with planner synonyms
             # folded into that search instead of duplicating every model angle.
             for facet in plan.research_facets:
-                for p in query_periods(facet.question) or plan.periods or [""]:
+                # A model paraphrase may mention only the fiscal year while
+                # the user asked for every quarter. Keep the explicit scope.
+                dates = query_periods(facet.question)
+                specific = [p for p in dates if p in plan.periods]
+                for p in specific or plan.periods or dates or [""]:
                     tasks.append(RetrievalTask(company,facet.query,period=p,purpose="narrative",
-                                               facet=facet.question,model_search=facet.model_search))
+                                               facet=facet.question,model_search=facet.model_search,table=facet.table))
         elif not plan.metrics and (plan.narrative or not plan.statements):
             # Preserve the original analysis question even if model-generated
             # subquestions focus too narrowly on retrieving metric values.
@@ -121,8 +126,18 @@ class Retriever:
             # headings and table labels without a sector-specific routing list.
             terms = set(tokens(task.question))
             headings = set(tokens(page["heading"]))
-            labels = set(tokens(" ".join(f["label"] for f in self.facts[page["page_id"]])))
-            return min(12, 2*len(terms & headings) + len(terms & labels))
+            facts = self.facts[page["page_id"]]
+            labels = set(tokens(" ".join(f["label"] for f in facts)))
+            score = min(12, 2*len(terms & headings) + len(terms & labels))
+            if task.table:
+                # A quantitative request needs aligned period-specific rows,
+                # not just a discussion containing the same keywords.
+                actual = [f for f in facts if f.get("status")=="parsed" and f.get("base") is not None
+                          and f.get("origin")!="semantic" and (not task.period or f.get("period")==task.period)]
+                matched = set(tokens(" ".join(f["label"] for f in actual))) & terms
+                if matched:
+                    score += 12 + min(12, 3*len(matched))
+            return score
         if task.facet:
             # Rank source *types of evidence* rather than counting ubiquitous
             # words like revenue or valuation in unrelated accounting notes.
@@ -246,6 +261,15 @@ class Retriever:
             if self.reranker and ranked:
                 ranked = self.reranker(task.question, ranked[:max(self.top_k*4,self.top_k)])
             chosen = ranked[:self.top_k]
+            if task.table:
+                # Keep the strongest direct numeric-table match within the
+                # existing retrieval budget, even if semantic search prefers
+                # a commentary page with similar terminology.
+                table_indexes=[i for i in indexes if direct[i]>12]
+                if table_indexes:
+                    strongest=docs[max(table_indexes,key=lambda i:signal[i]+metadata[i])]
+                    if not any(p["page_id"]==strongest["page_id"] for p in chosen):
+                        chosen=[strongest,*chosen[:self.top_k-1]]
             # Weak text/semantic matches must not return unrelated pages merely
             # because their filename contains a year. Full-file fallback reads
             # the highest ranked files via stored page artifacts, not fresh ingestion.

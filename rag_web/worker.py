@@ -87,9 +87,10 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
             payload["download"] = True
         else:
             content = str(result)
-        if frames and {"candidates","source_quote","base"}<=set(frames[-1]):
-            details = comparison_audit_markdown(frames[-1])
-            if details: audit_details.insert(0,details)
+        for frame in frames:
+            if {"candidates","source_quote","base"}<=set(frame):
+                details = comparison_audit_markdown(frame)
+                if details: audit_details.insert(0,details)
         if audit_details:
             audit_details.insert(0,f"### Execution time\nTotal query processing: {perf_counter()-started:.1f}s, including conversation context {context_seconds:.1f}s.")
         audit = "\n\n".join(audit_details)
@@ -99,8 +100,11 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
         try:
             # Full statements may have hundreds of line items; keep them tabular
             # unless the user explicitly asks for visuals.
-            plan = frames[-1].attrs.get("plan") if frames else None
-            payload["charts"] = build_charts(frames[-1]) if frames and (visual_request or not getattr(plan,"statements",[])) else []
+            payload["charts"] = []
+            for frame in frames:
+                plan = frame.attrs.get("plan")
+                if visual_request or not getattr(plan,"statements",[]):
+                    payload["charts"].extend(build_charts(frame))
         except Exception:
             LOG.exception("Could not generate chart presentation")
             payload["charts"] = []
