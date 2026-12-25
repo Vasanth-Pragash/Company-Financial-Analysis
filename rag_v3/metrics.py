@@ -6,10 +6,7 @@ Edit metric_definitions.json to register organization-specific conventions.
 """
 import json
 import re
-import sqlite3
-from contextlib import closing
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from pathlib import Path
 
 
@@ -176,29 +173,3 @@ def comparable_unit(rule, unit):
     if "per share" in unit:
         return unit
     return unit.split()[0] if unit else ""
-
-
-@lru_cache(maxsize=24)
-def _indexed_labels(db, stamp, companies):
-    """Discover arbitrary source labels from existing native facts, no reindex."""
-    with closing(sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True)) as con:
-        where = " WHERE f.company IN ("+",".join("?" for _ in companies)+")" if companies else ""
-        sql = "SELECT DISTINCT json_extract(j.value,'$.label') FROM pages p JOIN active_files f ON p.file_id=f.id JOIN json_each(p.facts) j"+where
-        return tuple(metric_name(label) for (label,) in con.execute(sql,companies) if isinstance(label,str))
-
-
-def discover_metrics(question, db, companies=()):
-    """Only exact multi-word source labels; never model-invented aliases.
-    Quoted labels and explicit metrics= remain supported for single words.
-    """
-    path = Path(db)
-    if not path.is_file(): return []
-    wal = Path(str(path)+"-wal")
-    stamps = (path.stat().st_mtime_ns,path.stat().st_size,wal.stat().st_mtime_ns if wal.exists() else 0)
-    q = " "+normalize(question)+" "
-    try:
-        labels = _indexed_labels(str(path.resolve()),stamps,tuple(sorted(companies)))
-    except sqlite3.Error:
-        return []
-    return sorted({label for label in labels if label not in RULES and 2<=len(label.split())<=12
-                   and len(label)>=7 and " "+label+" " in q},key=lambda label:(-len(label),label))

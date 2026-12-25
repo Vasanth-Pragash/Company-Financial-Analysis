@@ -20,7 +20,8 @@ from .layout import Cell, pdf_rows, line_text, TITLES, statement_title, unit_hea
 from .periods import DURATION, period
 from .regions import tesseract_data
 from .layout_recovery import _Clip
-from .query_plan import PlanningError, document_periods, file_type, period_sort, query_periods
+from .query_plan import PlanningError, file_type, period_sort, query_periods
+from .query_plan import search_periods as statement_source_periods
 from .reader import reference
 from .metric_recovery import choose_vision_model
 from .search import client
@@ -1522,12 +1523,6 @@ def target_match(actual, wanted, kind, fiscal_end):
 def statement_source_type(page):
     kind=file_type(page)
     return file_type(page["source"]) if kind=="document" else kind
-
-
-def statement_source_periods(page):
-    # Unconfirmed metadata can still nominate a filing by filename. Export
-    # dates are always independently verified from the original table header.
-    return document_periods(page) or query_periods(page["source"])
 
 
 def source_priority(page, wanted, fiscal_end):

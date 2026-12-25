@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Vasanth Pragash
 """Run from the project folder with python -m unittest -v test.test_rag_v3."""
 import hashlib
+import json
+import re
 import tempfile
 import unittest
 from test import model_response, planned_call
@@ -311,7 +313,22 @@ class LocalIndex(unittest.TestCase):
     def test_full_and_hybrid(self, search_api, reader_api, retrieval_api):
         api = reader_api.return_value
         api.show.return_value = {"modelinfo": {"test.context_length": 32768}}
-        api.chat.return_value = {"message": {"content": "Test response [TEST | sample.csv | CSV] [TEST | extra.txt | text]"}}
+        # The research reader uses distinct structured evidence-selection and
+        # final-answer protocols. Simulate each instead of returning raw prose.
+        def respond(**kwargs):
+            prompt = kwargs["messages"][1]["content"]
+            if "Select IDs of the passages" in prompt:
+                ids = re.findall(r"(?m)^\[(E\d+)\]$", prompt)
+                selected = list(dict.fromkeys(ids[:1] + ids[-1:]))
+                return {"message": {"content": json.dumps({"selected": selected})}}
+            if "Source ID key (filing context only):" in prompt:
+                ids = re.findall(r"(?m)^(\[S\d+\]): filing ", prompt)
+                return {"message": {"content": json.dumps({
+                    "answer": "Test response " + " ".join(ids), "limitations": ""
+                })}}
+            self.fail("Unexpected model reading stage")
+
+        api.chat.side_effect = respond
         retrieval_api.return_value = search_api.return_value
         search_api.return_value.chat.return_value = model_response(["TEST"],research=["Summarize the financial report"])
         search_api.return_value.list.return_value = {"models": [{"model": "nomic-embed-text:latest", "digest": "test-digest"}]}
@@ -331,6 +348,8 @@ class LocalIndex(unittest.TestCase):
         api.reset_mock()
         answer = ask(question, **selection)
         self.assertIn("Test response",answer)
+        self.assertIn("[TEST | sample.csv | CSV]",answer)
+        self.assertIn("[TEST | extra.txt | text]",answer)
         calls = "\n".join(c.kwargs["messages"][1]["content"] for c in api.chat.call_args_list)
         self.assertIn("FINAL_MARKER", calls)
         self.assertIn("sample.csv", calls)
@@ -355,7 +374,7 @@ class ReportTests(unittest.TestCase):
         api.chat.side_effect = [
             {"message": {"content": '{"choice": 1}'}},
             model_response(["DEMO"],research=["Summarize financial performance"]),
-            {"message": {"content": "Revenue was 78 million [DEMO | test.txt | text]"}},
+            {"message": {"content": json.dumps({"answer": "Revenue was 78 million [S1]", "limitations": ""})}},
             RuntimeError("Test the vision fallback"),
             {"message": {"content": "Balance Sheet 31.03.2025 Capital 161 02 49 Schedule 1"}},
         ]

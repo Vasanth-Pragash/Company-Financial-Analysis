@@ -31,7 +31,6 @@ from .query_plan import (
     period_sort,
     plan_question,
     require_model,
-    query_periods,
 )
 from .reader import citations_in, read_evidence, reference, ResearchEvidenceUnavailable, SYSTEM
 from .research_evidence import (estimate_tokens, token_batches, research_series, research_table_markdown)
@@ -241,12 +240,164 @@ def comparison_notes(notes, *, api, model, context, budget, progress):
     return groups[0] if groups else ""
 
 
+def _research_tables(question, grouped, plan, verified_refs, *, model, context, progress, on_audit, on_data):
+    """Build source-validated numerical tables before reading commentary."""
+    # The model chooses relevant native row IDs; Python supplies the numbers,
+    # calculations, citations and chart data shared by web and notebook users.
+    tables = {}
+    for company,group in grouped.items():
+        try:
+            frame=research_series(question,company,group,plan,model=model or "qwen3:14b",context=context,
+                                  progress=progress,on_audit=on_audit)
+        except Exception as error:
+            progress(f"Numerical research unavailable ({type(error).__name__}); continuing with original source reading.")
+            if on_audit is not None:
+                on_audit(f"### {company}: numerical research\n{type(error).__name__}: {str(error)[:200]}")
+            continue
+        if not frame.empty:
+            tables[company]=research_table_markdown(frame)
+            verified_refs[company].update(citations_in(tables[company]))
+            if on_data is not None:
+                on_data(frame)
+    return tables
+
+
+def _research_batches(grouped, context):
+    """Keep every retrieval objective while respecting the input context."""
+    # Keep the focused question list itself within context, as well as the
+    # source pages. Wide multi-year research may need several map calls per
+    # company. No subquestion is discarded to meet a model context limit.
+    for company, group in grouped.items():
+        batch, used, seen = [], 0, set()
+        for item in group:
+            objective = item["task"].facet or item["task"].question.split(". Research objective:",1)[0]
+            length = len(objective.encode())+8 if objective not in seen else 0
+            if batch and used+length > max(512,context//5):
+                yield company, batch
+                batch,used=[],0
+                seen=set()
+                length=len(objective.encode())+8
+            batch.append(item)
+            used += length
+            seen.add(objective)
+        if batch:
+            yield company, batch
+
+
+def _research_pages(group, table):
+    """Avoid reading duplicate table-only pages, but keep commentary evidence."""
+    selected = unique_pages(group)
+    if table is not None:
+        # Skip the pages already represented by the verified table only
+        # when they were not also retrieved for commentary. Keep other
+        # table-search results: they may disclose product details or
+        # explanatory footnotes that are not in the selected series.
+        table_refs=citations_in(table)
+        narrative_ids={p["page_id"] for p in unique_pages([s for s in group if not s["task"].table])}
+        remaining=[p for p in selected if p["page_id"] in narrative_ids or reference(p) not in table_refs]
+        if remaining:
+            selected=remaining
+    return selected
+
+
+def _research_prompt(question, company, group, plan, table, facts, context):
+    """Prepare an independent company reading and its evidentiary constraints."""
+    subquestions = list(dict.fromkeys(s["task"].facet or s["task"].question.split(". Research objective:",1)[0] for s in group))
+    local_questions = [local_objective(q,plan) for q in subquestions]
+    targets = list(dict.fromkeys(s["task"].period for s in group if s["task"].period))
+    time_scope = ", ".join(plan.periods or targets) or "the requested or latest available periods"
+    focused = (f"Analyze ONLY {company}, using only its evidence. This is an independent company reading; "
+               "peer comparison takes place later. Do not assess whether other companies have evidence.\n"
+               f"Research objective: {local_objective(question,plan)}\nReporting periods to investigate: {time_scope}\n"
+               "Use these evidence requests to guide the company-specific analysis, not as questions to repeat:\n" +
+               "\n".join(f"- {q}" for q in local_questions))
+    guard = ("Answer the user's actual question concisely. Give the most relevant findings first, with exact source references. "
+             "Do not list retrieval steps, unrelated metrics, raw source passages, repeated tables or candidate lists. "
+             "Distinguish management's stated drivers from analytical hypotheses and explicitly identify missing evidence. Never fill gaps from memory.")
+    if plan.research_facets:
+        numbered="\n".join(f"{i}. {part}" for i,part in enumerate(local_questions,1))
+        instruction = "Address all material parts of the user's question in one concise analytical brief. "
+        focused = (f"Research {company} independently. {instruction}"
+                   f"Research objective: {local_objective(question,plan)}\n"
+                   f"Reporting periods to investigate: {time_scope}\nRequested evidence objectives:\n{numbered}")
+        guard += (" Give an analyst's evidence-grounded interpretation, not just an extractive summary. "
+                  "Lead with the conclusion, then one compact table or a few short bullets for material changes and drivers. Do not use the evidence objectives as repetitive output headings. "
+                  "Respect the requested economic dimension. Product/service mix is not geographic segmentation; geography can explain a change but must not replace the requested categories. "
+                  "For changes over time, present a concise period-by-period table when comparable values exist. Keep the actual source labels and units; "
+                  "explicitly address each requested period, including gaps; do not replace the requested series with only the latest observation. "
+                  "distinguish amounts, shares, changes, overlapping categories and their denominators. Do not equate a portfolio share with profitability. "
+                  "Use reported shares where available; simple derived shares or growth rates require explicit compatible inputs, formula and citations, and must be labelled calculated. "
+                  "Use appropriate industry economics and observable return proxies when the requested return measure is not disclosed or not comparable. Explain the proxy, not a fictitious ROIC. "
+                  "Assess organic growth by distinguishing internal expansion/volume/mix from acquisitions, FX and transient effects. Assess profitability using reported profit or margins, not sales growth. "
+                  "Assess sustainability using actual recurring drivers, capacity utilisation, pricing, competition and relevant risks; clearly separate management expectations from actual outcomes. "
+                  "Discuss future prospects only as conditional analysis grounded in reported performance, capital needs, risks and management commentary. "
+                  "Identify the specific missing company-period or metric, and continue with all available evidence. Never treat unrelated or earlier data as the requested quarter.")
+    if table is not None:
+        guard += ("\nA source-backed numerical table will be displayed separately. Use it as the authoritative reported series and do NOT reproduce it or re-list every figure. "
+                  "Explain the meaningful changes and their implications, citing underlying reports; never infer a missing product profit or sales value. "
+                  "If separate figures for another requested category are not recovered, say so rather than claiming the category does not exist or treating a geographic segment as a product.\n"+table.replace("\\|","|"))
+    if facts is not None:
+        if facts and len(facts.encode())<context//4:
+            guard += " The verified structured results are " + facts + ". Do not replace these or confuse durations."
+        guard += (" Do not recalculate or repeat the supplied structured results, or claim a supplied verified result is missing. "
+                  "Other requested evidence, including numerical business breakdowns not covered by those results, still needs to be read and cited. "
+                  "Explain causes only where requested and supported; label hypotheses. Unresolved values remain review-only.")
+    guard += f" Discuss only {company}; never claim that another company's figures or reports are missing. Separate actual results from guidance and forecast."
+    absent = [date for date in plan.periods if date not in targets]
+    if absent:
+        guard += " No pages were selected for the following requested periods: " + ", ".join(absent) + ". Explain the coverage gap without declaring the figures undisclosed."
+    return focused, guard, subquestions, targets
+
+
+def _synthesize_company_readings(question, notes, incomplete, plan, docs, tables, company_context,
+                                 *, model, context, progress, on_audit):
+    """Compare supported company readings without discarding available answers."""
+    if len(notes) == 1:
+        return notes[0][1]
+    # The comparison is an additional step after the independent reads.
+    # Never replace a successful company analysis with a lossy synthesis.
+    from .reader import client
+    facts = "\n".join(f"{c}: {company_context[c]}" for c in plan.companies) if company_context is not None else ""
+    if tables:
+        facts += "\n"+"\n".join(tables.values()).replace("\\|","|")
+    final = "\n\n".join(f"### {name}\n{note}" for name,note in notes)
+    note_refs = set().union(*(citations_in(note) for _,note in notes)) | citations_in(facts)
+    evidenced = {p["company"] for p in docs if reference(p) in note_refs}
+    budget = context-4096-estimate_tokens(question+facts+SYSTEM)
+    if budget>=1200 and evidenced:
+        try:
+            api = client()
+            chosen_model = model or "qwen3:14b"
+            combined = comparison_notes(notes,api=api,model=chosen_model,context=context,budget=budget,progress=progress)
+            response = api.chat(model=chosen_model,messages=[{"role":"system","content":SYSTEM},
+                {"role":"user","content":f"Answer the comparative question directly using the company readings. Cover every requested company: {', '.join(plan.companies)}. Retain citations from each company with usable evidence, conflicts, gaps and material qualifications. Separate documented facts from hypotheses. Compare like-for-like categories and periods, explain meaningful differences in definitions, and do not turn a proxy into the requested measure. If the user asks which is best, explain the criteria, give the strongest supported conditional conclusion, and identify companies or periods that cannot be assessed; do not invent scores or forecast values. Do not repeat the company summaries or claim verified figures are missing.\nQuestion: {question}\nVerified structured context:\n{facts}\nCompany readings:\n{combined}"}],
+                options={"num_ctx":context,"num_predict":3072,"temperature":0},think=False if (model or "qwen3:14b").startswith("qwen3:") else None)
+            candidate = response["message"]["content"].strip()
+            refs = citations_in(candidate)
+            cited_companies = {p["company"] for p in docs if reference(p) in refs}
+            if (response.get("done_reason")!="length" and refs and refs<=note_refs
+                    and evidenced<=cited_companies):
+                if any(f.model_search for f in plan.research_facets):
+                    if on_audit is not None:
+                        on_audit("### Individual company readings\n"+final)
+                    final="### Comparative assessment\n"+candidate
+                    if incomplete:
+                        final += "\n\n### Coverage limitations\n" + "\n".join(
+                            f"- {c}: {explanation}" for c,explanation in incomplete.items())
+                else:
+                    final += "\n\n### Commonalities and differences\n"+candidate
+        except Exception as error:
+            progress(f"Synthesis unavailable ({type(error).__name__}); preserving all subanswers.")
+    if "### Commonalities and differences" not in final and "### Comparative assessment" not in final and len(plan.companies)>1:
+        final += "\n\nA fully grounded cross-company synthesis was not completed; the individual evidence above remains available."
+    return final
+
+
 def research(question, retrieved, *, model, context, overflow, progress, vision_model="auto", resolved=None, audit=False, on_audit=None, on_data=None):
     """Map independent focused retrieval results, then synthesize cited subanswers."""
     selections = retrieved["selections"]
     docs = unique_pages(selections)
     plan = retrieved["plan"]
-    broad_research=bool(plan.research_facets)
     research_started=perf_counter()
     company_context = {c:structured_context(resolved,c) for c in plan.companies}
     verified_refs = {c:citations_in(facts) for c,facts in company_context.items()}
@@ -280,101 +431,16 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
     for selection in selections:
         if selection["pages"]:
             grouped[selection["task"].company].append(selection)
-    # The model chooses relevant native row IDs; Python supplies the numbers,
-    # calculations, citations and chart data shared by web and notebook users.
-    tables={}
-    for company,group in grouped.items():
-        try:
-            frame=research_series(question,company,group,plan,model=model or "qwen3:14b",context=context,
-                                  progress=progress,on_audit=on_audit)
-        except Exception as error:
-            progress(f"Numerical research unavailable ({type(error).__name__}); continuing with original source reading.")
-            if on_audit is not None:
-                on_audit(f"### {company}: numerical research\n{type(error).__name__}: {str(error)[:200]}")
-            continue
-        if not frame.empty:
-            tables[company]=research_table_markdown(frame)
-            verified_refs[company].update(citations_in(tables[company]))
-            if on_data is not None:
-                on_data(frame)
+    tables = _research_tables(question, grouped, plan, verified_refs, model=model, context=context,
+                              progress=progress, on_audit=on_audit, on_data=on_data)
     notes = []
     incomplete = {}
-    # Keep the focused question list itself within context, as well as the
-    # source pages. Wide multi-year research may need several map calls per
-    # company. No subquestion is discarded to meet a model context limit.
-    work = []
-    for company, group in grouped.items():
-        batch, used, seen = [], 0, set()
-        for item in group:
-            objective = item["task"].facet or item["task"].question.split(". Research objective:",1)[0]
-            length = len(objective.encode())+8 if objective not in seen else 0
-            if batch and used+length > max(512,context//5):
-                work.append((company,batch))
-                batch,used=[],0
-                seen=set()
-                length=len(objective.encode())+8
-            batch.append(item)
-            used += length
-            seen.add(objective)
-        if batch:
-            work.append((company,batch))
-    for company, group in work:
-        selected = unique_pages(group)
-        if company in tables:
-            # Skip the pages already represented by the verified table only
-            # when they were not also retrieved for commentary. Keep other
-            # table-search results: they may disclose product details or
-            # explanatory footnotes that are not in the selected series.
-            table_refs=citations_in(tables[company])
-            narrative_ids={p["page_id"] for p in unique_pages([s for s in group if not s["task"].table])}
-            remaining=[p for p in selected if p["page_id"] in narrative_ids or reference(p) not in table_refs]
-            if remaining:
-                selected=remaining
-        subquestions = list(dict.fromkeys(s["task"].facet or s["task"].question.split(". Research objective:",1)[0] for s in group))
-        local_questions = [local_objective(q,plan) for q in subquestions]
-        targets = list(dict.fromkeys(s["task"].period for s in group if s["task"].period))
-        time_scope = ", ".join(plan.periods or targets) or "the requested or latest available periods"
-        focused = (f"Analyze ONLY {company}, using only its evidence. This is an independent company reading; "
-                   "peer comparison takes place later. Do not assess whether other companies have evidence.\n"
-                   f"Research objective: {local_objective(question,plan)}\nReporting periods to investigate: {time_scope}\n"
-                   "Use these evidence requests to guide the company-specific analysis, not as questions to repeat:\n" +
-                   "\n".join(f"- {q}" for q in local_questions))
-        guard = ("Answer the user's actual question concisely. Give the most relevant findings first, with exact source references. "
-                 "Do not list retrieval steps, unrelated metrics, raw source passages, repeated tables or candidate lists. "
-                 "Distinguish management's stated drivers from analytical hypotheses and explicitly identify missing evidence. Never fill gaps from memory.")
-        if broad_research:
-            numbered="\n".join(f"{i}. {part}" for i,part in enumerate(local_questions,1))
-            instruction = "Address all material parts of the user's question in one concise analytical brief. "
-            focused = (f"Research {company} independently. {instruction}"
-                       f"Research objective: {local_objective(question,plan)}\n"
-                       f"Reporting periods to investigate: {time_scope}\nRequested evidence objectives:\n{numbered}")
-            guard += (" Give an analyst's evidence-grounded interpretation, not just an extractive summary. "
-                      "Lead with the conclusion, then one compact table or a few short bullets for material changes and drivers. Do not use the evidence objectives as repetitive output headings. "
-                      "Respect the requested economic dimension. Product/service mix is not geographic segmentation; geography can explain a change but must not replace the requested categories. "
-                      "For changes over time, present a concise period-by-period table when comparable values exist. Keep the actual source labels and units; "
-                      "explicitly address each requested period, including gaps; do not replace the requested series with only the latest observation. "
-                      "distinguish amounts, shares, changes, overlapping categories and their denominators. Do not equate a portfolio share with profitability. "
-                      "Use reported shares where available; simple derived shares or growth rates require explicit compatible inputs, formula and citations, and must be labelled calculated. "
-                      "Use appropriate industry economics and observable return proxies when the requested return measure is not disclosed or not comparable. Explain the proxy, not a fictitious ROIC. "
-                      "Assess organic growth by distinguishing internal expansion/volume/mix from acquisitions, FX and transient effects. Assess profitability using reported profit or margins, not sales growth. "
-                      "Assess sustainability using actual recurring drivers, capacity utilisation, pricing, competition and relevant risks; clearly separate management expectations from actual outcomes. "
-                      "Discuss future prospects only as conditional analysis grounded in reported performance, capital needs, risks and management commentary. "
-                      "Identify the specific missing company-period or metric, and continue with all available evidence. Never treat unrelated or earlier data as the requested quarter.")
-        if company in tables:
-            guard += ("\nA source-backed numerical table will be displayed separately. Use it as the authoritative reported series and do NOT reproduce it or re-list every figure. "
-                      "Explain the meaningful changes and their implications, citing underlying reports; never infer a missing product profit or sales value. "
-                      "If separate figures for another requested category are not recovered, say so rather than claiming the category does not exist or treating a geographic segment as a product.\n"+tables[company].replace("\\|","|"))
-        if resolved is not None:
-            facts = company_context[company]
-            if facts and len(facts.encode())<context//4:
-                guard += " The verified structured results are " + facts + ". Do not replace these or confuse durations."
-            guard += (" Do not recalculate or repeat the supplied structured results, or claim a supplied verified result is missing. "
-                      "Other requested evidence, including numerical business breakdowns not covered by those results, still needs to be read and cited. "
-                      "Explain causes only where requested and supported; label hypotheses. Unresolved values remain review-only.")
-        guard += f" Discuss only {company}; never claim that another company's figures or reports are missing. Separate actual results from guidance and forecast."
-        absent = [date for date in plan.periods if date not in targets]
-        if absent:
-            guard += " No pages were selected for the following requested periods: " + ", ".join(absent) + ". Explain the coverage gap without declaring the figures undisclosed."
+    for company, group in _research_batches(grouped, context):
+        selected = _research_pages(group, tables.get(company))
+        focused, guard, subquestions, targets = _research_prompt(
+            question, company, group, plan, tables.get(company),
+            company_context[company] if resolved is not None else None, context,
+        )
         progress(f"Reading {company}: {len(subquestions)} subquestions, {len(selected)} pages")
         answer = ""
         reason = "Model did not identify sufficient cited commentary."
@@ -420,51 +486,78 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
             unavailable = "No source pages were retrieved for this company under the requested scope. No conclusion can be drawn for it."
             incomplete[company] = unavailable
             notes.append((company,unavailable))
-    if len(notes) == 1:
-        final = notes[0][1]
-    else:
-        # The comparison is an additional step after the independent reads.
-        # Never replace a successful company analysis with a lossy synthesis.
-        from .reader import client
-        facts = "\n".join(f"{c}: {company_context[c]}" for c in plan.companies) if resolved is not None else ""
-        if tables:
-            facts += "\n"+"\n".join(tables.values()).replace("\\|","|")
-        final = "\n\n".join(f"### {name}\n{note}" for name,note in notes)
-        note_refs = set().union(*(citations_in(note) for _,note in notes)) | citations_in(facts)
-        evidenced = {p["company"] for p in docs if reference(p) in note_refs}
-        budget = context-4096-estimate_tokens(question+facts+SYSTEM)
-        if budget>=1200 and evidenced:
-            try:
-                api = client()
-                chosen_model = model or "qwen3:14b"
-                combined = comparison_notes(notes,api=api,model=chosen_model,context=context,budget=budget,progress=progress)
-                response = api.chat(model=chosen_model,messages=[{"role":"system","content":SYSTEM},
-                    {"role":"user","content":f"Answer the comparative question directly using the company readings. Cover every requested company: {', '.join(plan.companies)}. Retain citations from each company with usable evidence, conflicts, gaps and material qualifications. Separate documented facts from hypotheses. Compare like-for-like categories and periods, explain meaningful differences in definitions, and do not turn a proxy into the requested measure. If the user asks which is best, explain the criteria, give the strongest supported conditional conclusion, and identify companies or periods that cannot be assessed; do not invent scores or forecast values. Do not repeat the company summaries or claim verified figures are missing.\nQuestion: {question}\nVerified structured context:\n{facts}\nCompany readings:\n{combined}"}],
-                    options={"num_ctx":context,"num_predict":3072,"temperature":0},think=False if (model or "qwen3:14b").startswith("qwen3:") else None)
-                candidate = response["message"]["content"].strip()
-                refs = citations_in(candidate)
-                cited_companies = {p["company"] for p in docs if reference(p) in refs}
-                if (response.get("done_reason")!="length" and refs and refs<=note_refs
-                        and evidenced<=cited_companies):
-                    if any(f.model_search for f in plan.research_facets):
-                        if on_audit is not None:
-                            on_audit("### Individual company readings\n"+final)
-                        final="### Comparative assessment\n"+candidate
-                        if incomplete:
-                            final += "\n\n### Coverage limitations\n" + "\n".join(
-                                f"- {c}: {explanation}" for c,explanation in incomplete.items())
-                    else:
-                        final += "\n\n### Commonalities and differences\n"+candidate
-            except Exception as error:
-                progress(f"Synthesis unavailable ({type(error).__name__}); preserving all subanswers.")
-        if "### Commonalities and differences" not in final and "### Comparative assessment" not in final and len(plan.companies)>1:
-            final += "\n\nA fully grounded cross-company synthesis was not completed; the individual evidence above remains available."
+    final = _synthesize_company_readings(
+        question, notes, incomplete, plan, docs, tables,
+        company_context if resolved is not None else None,
+        model=model, context=context, progress=progress, on_audit=on_audit,
+    )
     if tables:
         final="\n\n".join([*tables.values(),final])
     if on_audit is not None:
         on_audit(f"### Research reading time\n{perf_counter()-research_started:.1f}s (including fallback and synthesis).")
     return (final + ("\n\n"+image_note if image_note else "")
             + ("\n\n### Retrieved source pages (PDF positions / slide / sheet)\n" + source_list(docs) if audit else ""))
+
+
+def _recover_comparison(question, plan, data, docs, retrieval_options, recovery_options, progress):
+    """Resolve reported metrics, including targeted recovery of missing cells."""
+    fiscal = {p["company"]:p["fiscal_end"] for p in docs}
+    # A requested company with no matching source type still receives a missing row.
+    fiscal.update({c:3 for c in plan.companies if c not in fiscal})
+    result = compare(plan,data,fiscal)
+    if result.attrs["periods"]==["Unresolved period"] and plan.latest:
+        # A filing date is a search target, never proof of a reported value.
+        candidates = {p for doc in docs for p in document_periods(doc)}
+        if re.search(r"\b(?:quarterly|quarter|quarters|qoq)\b",question,re.I):
+            candidates = {p for p in candidates if p.startswith("Q")}
+        elif re.search(r"\b(?:annual|yearly|year|years)\b",question,re.I):
+            candidates = {p for p in candidates if p.startswith("FY")}
+        if candidates:
+            latest = max(candidates,key=lambda p:(period_sort(p),p.startswith("Q"),p))
+            result = compare(plan,data,fiscal,requested_periods=[latest])
+            plan.notes.append(f"Searching {latest}, inferred from filing names; exact source evidence is required.")
+    missing = result[result.base.isna()]
+    gap_retrieval = None
+    if not missing.empty:
+        gap_retrieval = retrieval_run(plan,docs,tasks=tasks_for(plan,missing),**retrieval_options)
+        recovered = recover_missing_metrics(gap_retrieval,docs,**recovery_options)
+        if not recovered.empty:
+            data = pd.concat([data,recovered],ignore_index=True)
+            result = compare(plan,data,fiscal,requested_periods=result.attrs["periods"])
+            progress(f"Reconciled source evidence: {len(missing)-int(result.base.isna().sum())} additional metric cells.")
+    return data, result, fiscal, gap_retrieval
+
+
+def _derive_missing_metrics(question, plan, result, docs, calculated_frames, gap_retrieval,
+                            calculation_options, on_audit):
+    """Ask the model for a calculation only where reported lookup failed."""
+    # Let the model decide whether unseen/missing metrics are derivable.
+    # This is independent of metric aliases, units, or the number of
+    # requested measures. Keep reported and calculated values distinct.
+    remaining = reported_rows_remaining(result, calculated_frames)
+    unresolved = remaining[remaining.base.isna()]
+    unresolved_metrics = list(dict.fromkeys(unresolved.metric))
+    if (unresolved_metrics
+            and not re.search(r"\b(?:reported|as.disclosed|published)\b",question,re.I)):
+        # Restrict fallback to unresolved reported metrics, not all the
+        # user's questions or already computed formula outputs. Do not
+        # quietly switch an explicitly quarterly request to annual data.
+        observed_periods = [p for p in result.attrs["periods"] if p!="Unresolved period"]
+        fallback_periods = plan.periods or observed_periods
+        if not fallback_periods or all(re.fullmatch(r"FY\d{4}",p) for p in fallback_periods):
+            if gap_retrieval and on_audit is not None:
+                on_audit("### Pages checked for directly reported metrics before attempting calculation\n"
+                         + source_list(unique_pages(gap_retrieval["selections"])))
+            objective = ("Consider deriving only these unresolved requested metrics: "
+                         + ", ".join(unresolved_metrics)
+                         + ". Use a consistent definition for all requested companies and periods; "
+                           "return reported if they cannot usefully be derived from financial statements.")
+            fallback_plan = replace(plan,calculation_request=objective,periods=fallback_periods,
+                                    calculation_metrics=unresolved_metrics)
+            targets = [(row.company, metric_name(row.metric), row.period) for row in unresolved.itertuples()]
+            calculated = calculation_result(fallback_plan,docs,**calculation_options,fallback=True,targets=targets)
+            return calculated
+    return None
 
 
 def answer_question(question, company=None, *, files=None, excel=None,
@@ -543,13 +636,12 @@ def answer_question(question, company=None, *, files=None, excel=None,
     calculation_options = dict(db=db,model=model,context=context,progress=progress,
                                on_data=calculated_frames.append,on_audit=on_audit)
 
-    def combined_data(reported=None):
+    def publish_data(reported=None):
         reported = reported_rows_remaining(reported, calculated_frames)
         frames = ([reported] if reported is not None and not reported.empty else []) + calculated_frames
-        return pd.concat(frames,ignore_index=True) if len(frames)>1 else frames[0] if frames else None
-
-    def publish_data(reported=None):
-        frame = combined_data(reported)
+        if not frames:
+            return None
+        frame = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
         if frame is not None and on_data is not None:
             on_data(frame)
         return frame
@@ -592,60 +684,19 @@ def answer_question(question, company=None, *, files=None, excel=None,
     options = dict(db=db,llm=True,top_files=top_files,top_k=top_k,
                    embed_model=embed_model,vector_backend=vector_backend,progress=progress,rerank_model=rerank_model,on_audit=on_audit)
     if comparison:
-        fiscal = {p["company"]:p["fiscal_end"] for p in docs}
-        # A requested company with no matching source type still receives a missing row.
-        fiscal.update({c:3 for c in plan.companies if c not in fiscal})
-        result = compare(plan,data,fiscal)
-        if result.attrs["periods"]==["Unresolved period"] and plan.latest:
-            # A filing date is a search target, never proof of a reported value.
-            candidates = {p for doc in docs for p in document_periods(doc)}
-            if re.search(r"\b(?:quarterly|quarter|quarters|qoq)\b",question,re.I):
-                candidates = {p for p in candidates if p.startswith("Q")}
-            elif re.search(r"\b(?:annual|yearly|year|years)\b",question,re.I):
-                candidates = {p for p in candidates if p.startswith("FY")}
-            if candidates:
-                latest = max(candidates,key=lambda p:(period_sort(p),p.startswith("Q"),p))
-                result = compare(plan,data,fiscal,requested_periods=[latest])
-                plan.notes.append(f"Searching {latest}, inferred from filing names; exact source evidence is required.")
-        missing = result[result.base.isna()]
-        gap_retrieval = None
-        if not missing.empty:
-            gap_retrieval = retrieval_run(plan,docs,tasks=tasks_for(plan,missing),**options)
-            recovered = recover_missing_metrics(gap_retrieval,docs,model=model,context=context,
-                            llm=True,progress=progress,full_files=fallback_full_files,
-                            full_scan=fallback_full_scan,vision_model=fallback_vision_model,
-                            vision_pages=fallback_vision_pages)
-            if not recovered.empty:
-                data = pd.concat([data,recovered],ignore_index=True)
-                result = compare(plan,data,fiscal,requested_periods=result.attrs["periods"])
-                progress(f"Reconciled source evidence: {len(missing)-int(result.base.isna().sum())} additional metric cells.")
-        # Let the model decide whether unseen/missing metrics are derivable.
-        # This is independent of metric aliases, units, or the number of
-        # requested measures. Keep reported and calculated values distinct.
-        remaining = reported_rows_remaining(result, calculated_frames)
-        unresolved = remaining[remaining.base.isna()]
-        unresolved_metrics = list(dict.fromkeys(unresolved.metric))
-        if (final_plan is None and unresolved_metrics
-                and not re.search(r"\b(?:reported|as.disclosed|published)\b",question,re.I)):
-            # Restrict fallback to unresolved reported metrics, not all the
-            # user's questions or already computed formula outputs. Do not
-            # quietly switch an explicitly quarterly request to annual data.
-            observed_periods = [p for p in result.attrs["periods"] if p!="Unresolved period"]
-            fallback_periods = plan.periods or observed_periods
-            if not fallback_periods or all(re.fullmatch(r"FY\d{4}",p) for p in fallback_periods):
-                if gap_retrieval and on_audit is not None:
-                    on_audit("### Pages checked for directly reported metrics before attempting calculation\n"
-                             + source_list(unique_pages(gap_retrieval["selections"])))
-                objective = ("Consider deriving only these unresolved requested metrics: "
-                             + ", ".join(unresolved_metrics)
-                             + ". Use a consistent definition for all requested companies and periods; "
-                               "return reported if they cannot usefully be derived from financial statements.")
-                fallback_plan = replace(plan,calculation_request=objective,periods=fallback_periods,
-                                        calculation_metrics=unresolved_metrics)
-                targets = [(row.company, metric_name(row.metric), row.period) for row in unresolved.itertuples()]
-                calculated = calculation_result(fallback_plan,docs,**calculation_options,fallback=True,targets=targets)
-                if calculated is not None:
-                    calculated_answer = "\n\n".join(filter(None,[calculated_answer,calculated]))
+        recovery_options = dict(model=model, context=context, llm=True, progress=progress,
+                                full_files=fallback_full_files, full_scan=fallback_full_scan,
+                                vision_model=fallback_vision_model, vision_pages=fallback_vision_pages)
+        data, result, fiscal, gap_retrieval = _recover_comparison(
+            question, plan, data, docs, options, recovery_options, progress,
+        )
+        if final_plan is None:
+            calculated = _derive_missing_metrics(
+                question, plan, result, docs, calculated_frames, gap_retrieval,
+                calculation_options, on_audit,
+            )
+            if calculated is not None:
+                calculated_answer = "\n\n".join(filter(None, [calculated_answer, calculated]))
         if final_plan is not None:
             derived = calculated_rows(final_plan,result,formulas)
             data = pd.concat([data,derived],ignore_index=True)

@@ -511,6 +511,79 @@ def output_value(result, unit):
     return f"{result.value:.4f}x", "multiple"
 
 
+def _statement_label_hints(filings, scope, context):
+    """Give the formula planner source labels without treating hints as verified inputs."""
+    # Give recipe planning actual source context before it chooses inputs.
+    # These native labels are hints only; the later row-ID binding is authoritative.
+    labels = {}
+    for _, _, selected, _ in filings:
+        for page in selected:
+            if primary_scope(page) != scope:
+                continue
+            try:
+                facts = json.loads(page.get("facts") or "[]")
+            except (ValueError, TypeError):
+                continue
+            for fact in facts:
+                kind, label = fact.get("statement"), fact.get("label")
+                if (kind in STATEMENT_KINDS and isinstance(label, str) and label
+                        and fact.get("origin") not in {"semantic", "vision"} and not fact.get("extraction_model")):
+                    labels.setdefault(kind, {}).setdefault(label[:160], None)
+    # Bound prompt size across large peer groups; no source values are omitted
+    # from binding because this list is only a hint to the formula planner.
+    label_budget = max(1000, min(context // 2, 6000)) // max(1, len(labels))
+    hints = {kind: "; ".join(rows)[:label_budget] for kind, rows in labels.items()}
+    return hints
+
+
+def _bind_company_inputs(company, period, selected, reason, company_inputs, scope, *,
+                         db, api, model, context, progress, on_audit):
+    """Select and verify rows for one company-period, repairing unresolved inputs once."""
+    bound, detail, missing = {}, {}, dict.fromkeys(company_inputs, reason or "No primary statement found for the requested scope.")
+    if selected:
+        try:
+            cells = candidate_cells(company, period, selected, company_inputs, scope, db)
+            if not cells:
+                raise ValueError("No verified numeric cells with the requested statement scope and dates.")
+            if on_audit is not None:
+                candidate_refs = list(dict.fromkeys(ref(row) for row in cells.values()))
+                on_audit(f"### {company} {period}: candidate input pages\n"
+                         f"{len(cells)} statement cells considered; selected and verified inputs are listed in the answer.\n"
+                         +"\n".join(f"- {source}" for source in candidate_refs))
+            catalogue = catalogue_rows(cells)
+            if len(json.dumps(catalogue).encode()) > max(1000, (context-4000)*3):
+                raise ValueError("Statement row catalogue exceeds the configured model context; increase the context.")
+            selection_payload = {"inputs": company_inputs, "company": company, "period": period,
+                                 "scope": scope, "rows": catalogue}
+            mapping = model_json(api, model, context, MAPPING_PROMPT, selection_payload)
+            bound, detail, missing = bind_inputs(company_inputs, mapping, cells, period, selected[0]["fiscal_end"])
+            if missing:
+                # Repair only the failed inputs, using the same formula.
+                # Good rows are retained and unavailable IDs are not offered again.
+                progress(f"Calculation | {company} | {period} | checking {len(missing)} unresolved inputs")
+                if on_audit is not None:
+                    on_audit("### Input mapping repair\n" + "\n".join(f"- {name}: {why}" for name, why in missing.items()))
+                accepted = {name: mapping["mapping"][name] for name in bound}
+                used = {key for keys in accepted.values() for key in keys}
+                remaining = {key: row for key, row in cells.items() if key not in used}
+                try:
+                    repaired = model_json(api, model, context, MAPPING_PROMPT, {
+                        **selection_payload, "inputs": {name: company_inputs[name] for name in missing},
+                        "rows": catalogue_rows(remaining), "rejected_mapping": {name: mapping.get("mapping", {}).get(name, []) for name in missing},
+                        "repair_reasons": missing,
+                    })
+                    recovered_bound, recovered_detail, missing = bind_inputs(
+                        {name: company_inputs[name] for name in missing}, repaired, remaining,
+                        period, selected[0]["fiscal_end"])
+                    bound.update(recovered_bound)
+                    detail.update(recovered_detail)
+                except Exception as error:
+                    progress(f"Input mapping retry unavailable ({type(error).__name__}); keeping verified inputs.")
+        except Exception as error:
+            missing = dict.fromkeys(company_inputs, f"Source input selection failed ({type(error).__name__}: {str(error)[:180]}).")
+    return bound, detail, missing
+
+
 def calculation_result(plan, docs, *, db, model, context, progress, on_data=None,
                        on_audit=None, api=None, fallback=False, targets=None):
     """Return a calculated answer, a clarification, or None for a reported-only request."""
@@ -548,26 +621,7 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
             on_audit("### Calculation planning failure\n"+message)
         return message + ("\n\n"+source_scope if source_scope else "")
 
-    # Give recipe planning actual source context before it chooses inputs.
-    # These native labels are hints only; the later row-ID binding is authoritative.
-    labels = {}
-    for _, _, selected, _ in filings:
-        for page in selected:
-            if primary_scope(page) != scope:
-                continue
-            try:
-                facts = json.loads(page.get("facts") or "[]")
-            except (ValueError, TypeError):
-                continue
-            for fact in facts:
-                kind, label = fact.get("statement"), fact.get("label")
-                if (kind in STATEMENT_KINDS and isinstance(label, str) and label
-                        and fact.get("origin") not in {"semantic", "vision"} and not fact.get("extraction_model")):
-                    labels.setdefault(kind, {}).setdefault(label[:160], None)
-    # Bound prompt size across large peer groups; no source values are omitted
-    # from binding because this list is only a hint to the formula planner.
-    label_budget = max(1000, min(context // 2, 6000)) // max(1, len(labels))
-    hints = {kind: "; ".join(rows)[:label_budget] for kind, rows in labels.items()}
+    hints = _statement_label_hints(filings, scope, context)
     requested_names = list(dict.fromkeys(m for _, m, _ in targets)) if targets else plan.calculation_metrics
     payload = {"question": plan.question, "calculation_objective": plan.calculation_request,
                "requested_output_names": requested_names,
@@ -642,47 +696,10 @@ def calculation_result(plan, docs, *, db, model, context, progress, on_data=None
         company_inputs = {name: spec for name, spec in inputs.items() if name in required}
         progress(f"Calculation | {company} | {period} | selecting statement inputs")
         lines.extend(["", f"#### {company} — {period}"])
-        bound, detail, missing = {}, {}, dict.fromkeys(company_inputs, reason or "No primary statement found for the requested scope.")
-        if selected:
-            try:
-                cells = candidate_cells(company, period, selected, company_inputs, scope, db)
-                if not cells:
-                    raise ValueError("No verified numeric cells with the requested statement scope and dates.")
-                if on_audit is not None:
-                    candidate_refs = list(dict.fromkeys(ref(row) for row in cells.values()))
-                    on_audit(f"### {company} {period}: candidate input pages\n"
-                             f"{len(cells)} statement cells considered; selected and verified inputs are listed in the answer.\n"
-                             +"\n".join(f"- {source}" for source in candidate_refs))
-                if len(json.dumps(catalogue_rows(cells)).encode()) > max(1000, (context-4000)*3):
-                    raise ValueError("Statement row catalogue exceeds the configured model context; increase the context.")
-                selection_payload = {"inputs": company_inputs, "company": company, "period": period,
-                                     "scope": scope, "rows": catalogue_rows(cells)}
-                mapping = model_json(api, model, context, MAPPING_PROMPT, selection_payload)
-                bound, detail, missing = bind_inputs(company_inputs, mapping, cells, period, selected[0]["fiscal_end"])
-                if missing:
-                    # Repair only the failed inputs, using the same formula.
-                    # Good rows are retained and unavailable IDs are not offered again.
-                    progress(f"Calculation | {company} | {period} | checking {len(missing)} unresolved inputs")
-                    if on_audit is not None:
-                        on_audit("### Input mapping repair\n" + "\n".join(f"- {name}: {why}" for name, why in missing.items()))
-                    accepted = {name: mapping["mapping"][name] for name in bound}
-                    used = {key for keys in accepted.values() for key in keys}
-                    remaining = {key: row for key, row in cells.items() if key not in used}
-                    try:
-                        repaired = model_json(api, model, context, MAPPING_PROMPT, {
-                            **selection_payload, "inputs": {name: company_inputs[name] for name in missing},
-                            "rows": catalogue_rows(remaining), "rejected_mapping": {name: mapping.get("mapping", {}).get(name, []) for name in missing},
-                            "repair_reasons": missing,
-                        })
-                        recovered_bound, recovered_detail, missing = bind_inputs(
-                            {name: company_inputs[name] for name in missing}, repaired, remaining,
-                            period, selected[0]["fiscal_end"])
-                        bound.update(recovered_bound)
-                        detail.update(recovered_detail)
-                    except Exception as error:
-                        progress(f"Input mapping retry unavailable ({type(error).__name__}); keeping verified inputs.")
-            except Exception as error:
-                missing = dict.fromkeys(company_inputs, f"Source input selection failed ({type(error).__name__}: {str(error)[:180]}).")
+        bound, detail, missing = _bind_company_inputs(
+            company, period, selected, reason, company_inputs, scope,
+            db=db, api=api, model=model, context=context, progress=progress, on_audit=on_audit,
+        )
         for output in company_outputs:
             expression, name = output["expression"], output["name"]
             variables = {node.id for node in ast.walk(ast.parse(expression, mode="eval")) if isinstance(node, ast.Name)}

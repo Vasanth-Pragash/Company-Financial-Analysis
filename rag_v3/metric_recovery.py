@@ -24,8 +24,8 @@ from .layout import (
     table_footnotes,
     unit_heading,
 )
-from .lookup import ALIASES, normalize
-from .metrics import compatible_unit, metric_name, metric_rule, unit_kind
+from .lookup import ALIASES
+from .metrics import compatible_unit, metric_name, metric_rule
 from .periods import DURATION, MONTH, period, YEAR
 from .query_plan import document_periods, query_periods
 from .reader import batches, page_image, reference

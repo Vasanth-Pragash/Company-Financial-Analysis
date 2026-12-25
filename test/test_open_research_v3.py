@@ -16,6 +16,7 @@ from rag_v3.research_evidence import (estimate_tokens, token_batches,
 from rag_v3.retrieval import tasks_for
 from rag_v3.store import DATABASE, ROOT, digest
 from rag_v3.query_plan import PlanningError, document_periods, search_periods
+from rag_v3.statement_export import statement_source_periods
 from test import model_response, planned_call
 from rag_web.presentation import build_charts
 
@@ -155,8 +156,10 @@ class OpenResearchTests(unittest.TestCase):
                 "reporting_period":""}
         self.assertEqual(document_periods(page), [])
         self.assertEqual(search_periods(page), ["Q1 FY2026"])
+        self.assertEqual(statement_source_periods(page), ["Q1 FY2026"])
         page["reporting_period"] = "Q2 FY2026"
         self.assertEqual(search_periods(page), ["Q2 FY2026"])
+        self.assertEqual(statement_source_periods(page), ["Q2 FY2026"])
 
     def test_series_candidates_reject_unverified_and_conflicting_values(self):
         def fact(label, value, **extra):

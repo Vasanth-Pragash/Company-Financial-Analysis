@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Vasanth Pragash
 """Look up facts without asking a language model to retype or scale them."""
-import json
 import re
 from decimal import Decimal
 from pathlib import Path

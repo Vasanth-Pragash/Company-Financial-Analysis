@@ -21,12 +21,6 @@ class ResearchFacet:
     table: str = ""  # Model's description of the requested numerical breakdown, if any.
 
 
-def question_parts(question):
-    """Keep each explicit question, including separate lines and numbered asks."""
-    parts = re.split(r"(?<=\?)\s*|\n+|(?<=[.!])\s+(?=(?:what|which|why|how|any|explain|identify|assess|compare)\b)",question,flags=re.I)
-    return list(dict.fromkeys(p.strip() for p in parts if p.strip())) or [question]
-
-
 def topic_words(text):
     stop = set("what which how why are is the a for of to in and their they company most any see this that it do does on makes make".split())
     return set(re.findall(r"[a-z0-9]+",text.lower()))-stop

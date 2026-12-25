@@ -21,6 +21,55 @@ DEFAULT_SETTINGS = {
 }
 
 
+def _prepare_response(result, frames, audit_details, export, standalone, db, started, context_seconds):
+    """Format the result, with optional charts and source previews isolated from the answer."""
+    payload = {}
+    if isinstance(result,pd.DataFrame):
+        plan = result.attrs.get("plan")
+        content = comparison_markdown(result,plan) if plan and {"metric","candidates","rank_direction"}<=set(result) else dataframe_markdown(result)
+        if not frames:
+            frames.append(result)
+    elif isinstance(result,Path):
+        if result.resolve() != export.resolve() or not export.is_file():
+            raise ValueError("Unexpected export destination.")
+        content = ("### Financial workbook ready\nThe workbook contains reported values, units and source references. "
+                   "For full financial statements, source-cell and accounting reconciliation checks must pass before publication.")
+        coverage=next((detail for detail in audit_details if detail.startswith("### Export coverage")),None)
+        if coverage:
+            content += "\n\n"+coverage
+        payload["download"] = True
+    else:
+        content = str(result)
+    for frame in frames:
+        if {"candidates","source_quote","base"}<=set(frame):
+            details = comparison_audit_markdown(frame)
+            if details: audit_details.insert(0,details)
+    if audit_details:
+        audit_details.insert(0,f"### Execution time\nTotal query processing: {perf_counter()-started:.1f}s, including conversation context {context_seconds:.1f}s.")
+    audit = "\n\n".join(audit_details)
+    if audit: payload["audit"] = audit
+    # Presentation enhancements must not discard a completed research answer.
+    visual_request = bool(re.search(r"\b(chart|graph|image|visual|plot|figure)\b|\bshow\b.*\b(?:page|slide)\b",standalone,re.I))
+    try:
+        # Full statements may have hundreds of line items; keep them tabular
+        # unless the user explicitly asks for visuals.
+        payload["charts"] = []
+        for frame in frames:
+            plan = frame.attrs.get("plan")
+            if visual_request or not getattr(plan,"statements",[]):
+                payload["charts"].extend(build_charts(frame))
+    except Exception:
+        LOG.exception("Could not generate chart presentation")
+        payload["charts"] = []
+    try:
+        payload["sources"] = references(content+"\n"+audit,db)
+    except Exception:
+        LOG.exception("Could not resolve source preview references")
+        payload["sources"] = []
+    payload["visual_request"] = visual_request
+    return content, payload
+
+
 def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
     message_id = job["id"]
     user = store.previous_user(job)
@@ -70,50 +119,9 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
                 raise LookupError("The attached workbook is unavailable. Attach it again and retry.")
             options["existing_workbook"] = upload
         result = answer(standalone, **options)
-        payload = {}
-        if isinstance(result,pd.DataFrame):
-            plan = result.attrs.get("plan")
-            content = comparison_markdown(result,plan) if plan and {"metric","candidates","rank_direction"}<=set(result) else dataframe_markdown(result)
-            if not frames:
-                frames.append(result)
-        elif isinstance(result,Path):
-            if result.resolve() != export.resolve() or not export.is_file():
-                raise ValueError("Unexpected export destination.")
-            content = ("### Financial workbook ready\nThe workbook contains reported values, units and source references. "
-                       "For full financial statements, source-cell and accounting reconciliation checks must pass before publication.")
-            coverage=next((detail for detail in audit_details if detail.startswith("### Export coverage")),None)
-            if coverage:
-                content += "\n\n"+coverage
-            payload["download"] = True
-        else:
-            content = str(result)
-        for frame in frames:
-            if {"candidates","source_quote","base"}<=set(frame):
-                details = comparison_audit_markdown(frame)
-                if details: audit_details.insert(0,details)
-        if audit_details:
-            audit_details.insert(0,f"### Execution time\nTotal query processing: {perf_counter()-started:.1f}s, including conversation context {context_seconds:.1f}s.")
-        audit = "\n\n".join(audit_details)
-        if audit: payload["audit"] = audit
-        # Presentation enhancements must not discard a completed research answer.
-        visual_request = bool(re.search(r"\b(chart|graph|image|visual|plot|figure)\b|\bshow\b.*\b(?:page|slide)\b",standalone,re.I))
-        try:
-            # Full statements may have hundreds of line items; keep them tabular
-            # unless the user explicitly asks for visuals.
-            payload["charts"] = []
-            for frame in frames:
-                plan = frame.attrs.get("plan")
-                if visual_request or not getattr(plan,"statements",[]):
-                    payload["charts"].extend(build_charts(frame))
-        except Exception:
-            LOG.exception("Could not generate chart presentation")
-            payload["charts"] = []
-        try:
-            payload["sources"] = references(content+"\n"+audit,db)
-        except Exception:
-            LOG.exception("Could not resolve source preview references")
-            payload["sources"] = []
-        payload["visual_request"] = visual_request
+        content, payload = _prepare_response(
+            result, frames, audit_details, export, standalone, db, started, context_seconds,
+        )
         if not store.finish(message_id,content,payload,standalone) and export.is_file():
             export.unlink()
     except Exception as error:

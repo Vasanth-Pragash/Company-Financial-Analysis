@@ -42,6 +42,31 @@ class WebStorageTests(unittest.TestCase):
             self.assertEqual(options["fallback_vision_model"],"local-vision")
             self.assertEqual(store.message(message_id)["status"],"complete")
 
+    def test_presentation_failure_keeps_completed_answer(self):
+        """Charts and source previews are optional, not prerequisites for an answer."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            store = ChatStore(folder / "chat.sqlite")
+            chat = store.create()
+            message_id = store.enqueue(chat["id"], "Show the change in production.", {})
+
+            def answer(question, **options):
+                options["on_data"](pd.DataFrame({"period": ["Q1", "Q2"], "production": [10, 12]}))
+                options["on_audit"]("Verified production observations.")
+                return "Production increased."
+
+            with patch("rag_web.worker.build_charts", side_effect=ValueError("chart failed")), \
+                    patch("rag_web.worker.references", side_effect=ValueError("preview failed")), \
+                    self.assertLogs("rag_web.worker", level="ERROR"):
+                run_job(store, store.claim(), folder / "financial.sqlite", folder, answer=answer)
+
+            message = store.message(message_id)
+            self.assertEqual(message["status"], "complete")
+            self.assertEqual(message["content"], "Production increased.")
+            self.assertEqual(message["payload"]["charts"], [])
+            self.assertEqual(message["payload"]["sources"], [])
+            self.assertIn("Verified production observations.", message["payload"]["audit"])
+
     def test_chat_isolation_queue_recovery_and_cascade(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/"chat.sqlite"

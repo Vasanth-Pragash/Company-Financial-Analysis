@@ -5,7 +5,6 @@ A review describes one source path and its current SHA-256 edition; no company
 master is maintained. Excluded documents cannot reappear on a normal refresh.
 """
 import json
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from contextlib import closing
