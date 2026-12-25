@@ -81,6 +81,9 @@ def run_job(store, job, db, data_dir, defaults=None, answer=answer_question):
                 raise ValueError("Unexpected export destination.")
             content = ("### Financial workbook ready\nThe workbook contains reported values, units and source references. "
                        "For full financial statements, source-cell and accounting reconciliation checks must pass before publication.")
+            coverage=next((detail for detail in audit_details if detail.startswith("### Export coverage")),None)
+            if coverage:
+                content += "\n\n"+coverage
             payload["download"] = True
         else:
             content = str(result)

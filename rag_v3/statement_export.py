@@ -41,6 +41,7 @@ class StatementTable:
     periods: list
     headings: list
     caption: str
+    condensed: bool = False
 
 
 # The model receives source cell coordinates and identifiers, never permission to
@@ -322,9 +323,16 @@ def parse_table(spec, grids, page, previous=None):
         raise StatementValidationError("Trailing unresolved wrapped source label.")
     if not any(row["values"] for row in output):
         raise StatementValidationError("Selected table has no reported figures.")
-    table = StatementTable(kind, scope, page, output, periods, headings, caption)
+    condensed = any(re.match(r"^(?:summary|condensed|abridged)\b",line_text(row),re.I)
+                    and export_statement_title(line_text(row))==kind for row in grid[:first-1])
+    table = StatementTable(kind, scope, page, output, periods, headings, caption, condensed)
     return table, positions
 
+
+
+def export_statement_title(text):
+    """Recognize explicitly named condensed statements, not KPI summaries."""
+    return statement_title(re.sub(r"^(?:summary|abridged)\s+","",text.strip(),flags=re.I))
 
 
 def primary_title(grid, kinds):
@@ -340,7 +348,7 @@ def primary_title(grid, kinds):
     # A genuine title may include a reporting date, but not a description of
     # multiple other statements or a cross-reference to a numbered note.
     return [(i, kind) for i,text in enumerate(headings,1)
-            if (kind := statement_title(text)) in kinds and (i<=6 or any(
+            if (kind := export_statement_title(text)) in kinds and (i<=6 or any(
                 sum(bool(period(c.text)) for c in row)>=2 for row in grid[i:i+8])) and not any(
                 sum(bool(period(c.text)) for c in row)>=2 for row in grid[:i-1]) and not re.search(
                 r"\b(?:and the|refer(?:ence)? (?:to )?note|included in|read in conjunction|as part of)\b|, the |, and ",
@@ -425,7 +433,7 @@ def native_statement_manifest(grid, page, kinds, scope, grid_number=1):
     stop = len(grid)+1
     for r in range(date_row+1,len(grid)+1):
         text = line_text(grid[r-1]).strip()
-        if (statement_title(text) or re.match(r"^(?:notes to (?:the )?financial statements|the (?:accompanying )?schedules? referred|the above cash flow statement|as per our report|for and on behalf|notes?\s*:|notes?\s*$|schedules?\s*$)",text,re.I)):
+        if (export_statement_title(text) or re.match(r"^(?:average (?:fx|foreign exchange|exchange) rate\b|notes to (?:the )?financial statements|the (?:accompanying )?schedules? referred|the above cash flow statement|as per our report|for and on behalf|notes?\s*:|notes?\s*$|schedules?\s*$)",text,re.I)):
             stop = r
             break
     # Use exact physical column ownership. Corroborate irregular two-digit
@@ -530,7 +538,7 @@ def presentation_grid(grid, fiscal):
         return grid
     i, anchors = dates
     growth = [c.center for row in grid[max(0,i-3):i+2] for c in row
-              if re.fullmatch(r"(?:growth(?:\s*%)?|(?:%\s*)?(?:yoy|qoq)(?:\s*(?:chg\.?|change))?(?:\s*\(%\))?|\((?:yoy|qoq)\)|%\s*(?:change|growth)|(?:change|variance)\s*%|inc\s*/\s*\(dec\)|Q[1-4]-o-Q[1-4])",c.text.strip(),re.I)]
+              if re.fullmatch(r"(?:growth(?:\s*%)?|(?:%\s*)?(?:y[- ]?o[- ]?y|q[- ]?o[- ]?q)(?:\s*(?:chg\.?|change))?(?:\s*\(%\))?|\((?:yoy|qoq)\)|%\s*(?:change|growth)|\(\s*%\s*\)\s*(?:chg\.?|change)|(?:chg\.?|change)\s*\(%\)|(?:change|variance)\s*%|inc\s*/\s*\(dec\)|Q[1-4]-o-Q[1-4])",c.text.strip(),re.I)]
     if not growth:
         return grid
     spacing=min(b-a for a,b in zip(anchors,anchors[1:]))
@@ -541,7 +549,7 @@ def presentation_grid(grid, fiscal):
     # Keep the original title/unit/period headers, even when the unit caption
     # is printed above the chart. Drop comparison cells only in data rows.
     return [row if r<=i else [c for c in row if c.center<=right and
-            not any(abs(c.center-x)<spacing*.38 for x in growth)] for r,row in enumerate(grid)]
+            not (c.center>=anchors[0]-spacing*.48 and min(abs(c.center-x) for x in growth)<min(abs(c.center-a) for a in anchors))] for r,row in enumerate(grid)]
 
 
 def native_pdf_tables(pdf, pages, kinds, scope, progress):
@@ -710,6 +718,40 @@ def confirm_ocr(api, vision_model, context, pdf, table, page):
                 if not isinstance(visual,str) or (value is None and clean(visual) not in {"-","–","—"}) or (value is not None and number(visual)!=value):
                     raise StatementValidationError(f"OCR and original image disagree for {row['label']}: {raw!r} vs {visual!r}.")
 
+def review_source_manifest(api,model,context,specs,grids,kinds,scope):
+    """Give the reviewer exact row membership, not a range it must calculate."""
+    covered=defaultdict(set)
+    for spec in specs:
+        g,first,last=(spec.get(k) for k in ("grid","first","last"))
+        if not all(type(x) is int for x in (g,first,last)) or not 1<=g<=len(grids) or not 1<=first<=last<=len(grids[g-1]):
+            raise StatementValidationError("Invalid manifest grid or inclusive row range.")
+        covered[g].update(range(first,last+1))
+    membership=[{"grid":g,"included_rows":sorted(covered[g]),
+                 "outside_rows":[r for r in range(1,len(grid)+1) if r not in covered[g]]}
+                for g,grid in enumerate(grids,1)]
+    prompt=("Independently check the proposed primary statement against the ORIGINAL numbered grid on THIS page only. "
+            "Python has already calculated inclusive row membership for each grid. A row in included_rows is NOT omitted. "
+            "Review only actual statement rows, including EPS and unlabelled subtotals. Exclude headers, page numbers, "
+            "signatures, footers, separate schedules and growth/comparison columns. Do not require all requested kinds "
+            "on each page. A null requested scope permits any printed scope or unspecified. "
+            "Return JSON {complete:true/false, reason:string, omitted_rows:[{grid:integer,row:integer}]}. "
+            "If a financial row is omitted, reference its exact physical grid and row in outside_rows; never report "
+            "an included row as omitted. If an included row is incorrect, explain that different issue in reason.")
+    payload={"manifest":specs,"grids":grid_payload(grids),"membership":membership,"scope":scope,"kinds":kinds}
+    review=request_json(api,model,context,prompt,payload)
+    omitted=review.get("omitted_rows",[])
+    contradictory=isinstance(omitted,list) and any(isinstance(item,dict) and
+        type(item.get("grid")) is int and type(item.get("row")) is int and
+        item["row"] in covered[item["grid"]] for item in omitted)
+    if contradictory:
+        # Retry once with the contradiction highlighted. Never waive source
+        # completeness merely because a model's first response was incorrect.
+        review=request_json(api,model,context,prompt,{**payload,"previous_review":review,
+            "correction":"Your previous answer marked an included row as omitted. Use the computed row membership."})
+    if review.get("complete") is not True or review.get("omitted_rows"):
+        raise StatementValidationError(str(review.get("reason") or "Source range completeness not confirmed."))
+
+
 def read_tables(api, model, context, all_pages, kinds, scope, progress, *, broad=False, vision_model="auto"):
     path = Path(all_pages[0]["path"])
     if digest(path) != all_pages[0]["digest"]:
@@ -759,17 +801,7 @@ def read_tables(api, model, context, all_pages, kinds, scope, progress, *, broad
                 if not isinstance(specs, list):
                     raise StatementValidationError("No valid table manifest.")
                 if specs:
-                    review = request_json(api, model, context,
-                        "Independently check this proposed table manifest against the ORIGINAL numbered grid on THIS page only. "
-                        "The range must include the primary statement's actual financial rows on this page, including EPS "
-                        "and unlabelled subtotals. Header rows, dates, units, page numbers, signatures, footers and unrelated "
-                        "notes/schedules MUST be outside the range. Do not require all requested statement kinds on each page. "
-                        "A null requested scope permits any printed accounting scope or unspecified; it is not an error. "
-                        "Return JSON {complete:true/false, reason:string}. If false, identify the exact omitted financial row "
-                        "number or wrong source cell reference; never reject merely because the selected range is smaller than the grid.",
-                        {"manifest":specs,"grids":grid_payload(source_grids),"scope":scope,"kinds":kinds})
-                    if review.get("complete") is not True:
-                        raise StatementValidationError(str(review.get("reason") or "Source range completeness not confirmed."))
+                    review_source_manifest(api,model,context,specs,source_grids,kinds,scope)
                 parsed = []
                 for spec in specs:
                     if spec.get("kind") not in kinds:
@@ -1120,6 +1152,52 @@ def native_accounting_plan(indexed, monetary, kind, periods=None, fiscal_end=3):
                         return checks
                 except (ValueError,IndexError):
                     pass  # Other published formats use the model's accounting plan.
+            # A condensed industrial P&L can start with reported gross
+            # profit and its margin, without publishing cost of sales.
+            # Check revenue against the printed margin separately; use
+            # the source's signed expense/adjustment bridge for all totals.
+            if any(re.fullmatch(r"gross profit",labels[k],re.I) for k in keys):
+                try:
+                    revenue=one(r"revenue(?: from operations)?|net sales")
+                    gross=one(r"gross profit")
+                    overhead=one(r"overheads?|operating expenses?")
+                    ebitda=one(r"EBITDA(?: \(before [^)]+\))?")
+                    operating=[k for k in keys if re.fullmatch(r"Operating EBITDA(?: \(before [^)]+\))?",labels[k],re.I)]
+                    if len(operating)>1:
+                        return []
+                    op=operating[0] if operating else ebitda
+                    pre=one(r"PBT(?: before (?:exceptional items|share of profit\s*/\s*\(loss\) of JV))?|profit before tax")
+                    pat=one(r"profit after tax|net profit after tax")
+                    owner=one(r"net profit(?: attributable to (?:owners|shareholders).*)?")
+                    # Determine the printed expense convention from the
+                    # explicitly labelled overhead expense, not by fitting
+                    # either sign to the reported profit totals.
+                    signs={v.compare(Decimal(0)) for v in indexed[overhead]["values"] if v not in (None,Decimal(0))}
+                    if len(signs)!=1 or keys[:2]!=[revenue,gross] or keys[-1]!=owner:
+                        return []
+                    signed=next(iter(signs))<0
+                    if not keys.index(gross)<keys.index(op)<=keys.index(ebitda)<keys.index(pre)<keys.index(pat)<keys.index(owner):
+                        return []
+                    def deductions(terms):
+                        if signed:
+                            return []
+                        # Positive-cost convention: expenses and (gain)/loss
+                        # lines reduce the subtotal; income and signed shares
+                        # of profit/loss remain additions.
+                        return [k for k in terms if re.match(
+                            r"overheads?|operating expenses?|finance costs?|depreciation|amortisation|tax(?: expense)?|exceptional items?|fx \(gain\)\s*/\s*loss|one time expense",labels[k],re.I)]
+                    def bridge(name,start,end):
+                        terms=inside(start,end)
+                        add(name,end,[start,*terms],minus=deductions(terms))
+                    bridge("Gross profit to operating EBITDA",gross,op)
+                    if op!=ebitda:
+                        bridge("Operating EBITDA to reported EBITDA",op,ebitda)
+                    bridge("EBITDA to pretax profit",ebitda,pre)
+                    bridge("Pretax profit to profit after tax",pre,pat)
+                    bridge("Profit attributable to owners",pat,owner)
+                    return checks
+                except (ValueError,IndexError):
+                    pass
             # Regulatory profit/loss format with separately printed
             # operating/investment income, tax and appropriation subtotals.
             if any(re.fullmatch(r"total \(A\)",labels[k],re.I) for k in keys) and any(
@@ -1253,6 +1331,51 @@ def native_accounting_plan(indexed, monetary, kind, periods=None, fiscal_end=3):
     except (ValueError,IndexError):
         return []
 
+def published_margin_checks(indexed, columns, periods):
+    """Validate explicit gross/EBITDA margins without inventing a cost row."""
+    audits=[]; covered=set()
+    def unique(pattern, unit=None):
+        found=[k for k,r in indexed.items() if re.fullmatch(pattern,r["label"].strip(),re.I)
+               and (unit is None or r["unit"]==unit)]
+        return found[0] if len(found)==1 else None
+    revenue=unique(r"revenue(?: from operations)?|net sales")
+    if not revenue:
+        return audits,covered
+    for name,pattern in (("Gross",r"gross profit"),("EBITDA",r"(?:operating )?EBITDA(?: \(before [^)]+\))?")):
+        margin=unique(name+r" margin","%")
+        if not margin:
+            continue
+        # A table may show operating EBITDA and reported EBITDA separately.
+        # The margin belongs to the immediately preceding named subtotal.
+        profit=unique(pattern)
+        if not profit:
+            keys=list(indexed)
+            previous=keys[keys.index(margin)-1] if keys.index(margin)>0 else None
+            if previous and re.fullmatch(pattern,indexed[previous]["label"],re.I):
+                profit=previous
+        if not profit:
+            continue
+        rev,pr,ratio=(indexed[k] for k in (revenue,profit,margin))
+        if not currencies(rev["unit"]) or currencies(rev["unit"])!=currencies(pr["unit"]):
+            raise StatementValidationError("Margin comparison has incompatible monetary units.")
+        for j in columns:
+            rv,pv,mv=(r["values"][j] for r in (rev,pr,ratio))
+            if None in (rv,pv,mv) or rv<=0:
+                raise StatementValidationError(f"{periods[j]}: {name} margin has missing or invalid inputs.")
+            base=rv*rev["factor"]; actual=pv*pr["factor"]; fraction=mv*ratio["factor"]
+            expected=base*fraction
+            rerr=rounding_half(rv)*rev["factor"]
+            merr=rounding_half(mv)*ratio["factor"]
+            tolerance=rounding_half(pv)*pr["factor"]+abs(fraction)*rerr+(abs(base)+rerr)*merr
+            if abs(expected-actual)>tolerance:
+                raise StatementValidationError(f"{periods[j]}: {name} margin disagrees with reported revenue and profit.")
+            audits.append(dict(period=periods[j],name=f"{name} margin × revenue",actual=actual,
+                               expected=expected,tolerance=tolerance,source=pr["location"],
+                               formula=f"{rev['label']} ({rev['location']}) × {ratio['label']} ({ratio['location']})"))
+        covered.update((revenue,profit))
+    return audits,covered
+
+
 def validate_statement(api, model, context, tables, *, columns=None):
     """Verify period coverage and accounting identities for every source column."""
     if not tables:
@@ -1291,7 +1414,9 @@ def validate_statement(api, model, context, tables, *, columns=None):
             checks = answer.get("checks")
             if not isinstance(checks,list) or not checks:
                 raise StatementValidationError("No accounting reconciliation proposed.")
-            audit, covered, results = [], set(), set()
+            audit, covered = (published_margin_checks(indexed,columns,first.periods)
+                              if first.kind=="income_statement" else ([],set()))
+            results=set()
             for check in checks:
                 result = str(check.get("result"))
                 terms = check.get("terms")
@@ -1501,6 +1626,15 @@ def cross_statement_checks(selected):
                           file=b.page["source"],source=br["location"],formula=f"{a.page['source']} | {ar['location']}"))
     return audit
 
+def permits_partial_statements(question):
+    """Only explicit permission allows an incomplete set of statements."""
+    return bool(re.search(
+        r"\b(?:what(?:['’]s|s| is)? (?:possible|available)|"
+        r"(?:whatever|whichever|as many as|as much as)(?: is| are)? (?:possible|available)|"
+        r"(?:if|where|when) available|(?:any|all) available(?: statements?)?|"
+        r"at least (?:what|whatever) (?:is )?available|best effort)\b",question,re.I))
+
+
 def validated_export(plan, docs, target, *, model, context, progress=print, on_audit=None, vision_model="auto", existing_workbook=None):
     """Build the entire export in memory before an exclusive, verified save."""
     from .excel import write_validated_statements
@@ -1513,6 +1647,8 @@ def validated_export(plan, docs, target, *, model, context, progress=print, on_a
     for page in docs:
         files[(page["company"],page["path"])].append(page)
     selected, audit, cached, display_periods = [], [], {}, []
+    omissions=[]
+    allow_partial=permits_partial_statements(plan.question)
     for company in plan.companies:
         company_scope = plan.scope
         sources = [sorted(pages,key=lambda p:p["page"]) for (ticker,_),pages in files.items() if ticker==company]
@@ -1565,6 +1701,11 @@ def validated_export(plan, docs, target, *, model, context, progress=print, on_a
             # Keep one filing and one scope per requested statement set. Try
             # alternate eligible material instead of combining isolated rows.
             options = eligible_statement_sources(sources, wanted, fiscal, plan)
+            if not options and allow_partial:
+                omissions.extend(dict(company=company,period=wanted or "Requested filing",statement=kind,
+                                      reason="No eligible indexed filing for this reporting period.")
+                                 for kind in plan.statements)
+                continue
             if not options:
                 raise StatementValidationError(
                     f"No eligible filing for {company} {wanted or 'requested filing'}. "
@@ -1574,16 +1715,27 @@ def validated_export(plan, docs, target, *, model, context, progress=print, on_a
             errors = []
             completed = False
             verified_groups = {}
+            scope_order = [company_scope] if company_scope else ["consolidated","standalone","unspecified"]
+            def best_scope():
+                return max(scope_order,key=lambda scope:sum((scope,k) in verified_groups for k in plan.statements))
             for source in options:
                 p = source[0]
                 for broad in (False, True):
                     try:
-                        cache_key = (p["path"],broad)
+                        search_kinds=plan.statements
+                        if allow_partial and verified_groups:
+                            search_kinds=[kind for kind in plan.statements if (best_scope(),kind) not in verified_groups]
+                            # We already have a validated statement. Search for
+                            # the missing ones, not the same P&L in later decks.
+                            # Image-only or uncertain pages still get recovery.
+                            if not candidate_pages(source,search_kinds) and not any(
+                                    page.get("warning") for page in source):
+                                continue
+                        cache_key = (p["path"],broad,tuple(search_kinds))
                         if cache_key not in cached:
                             progress(f"Locating full statements in {p['source']}")
-                            cached[cache_key] = read_tables(api,model,context,source,plan.statements,plan.scope,progress,broad=broad,vision_model=vision_model)
+                            cached[cache_key] = read_tables(api,model,context,source,search_kinds,plan.scope,progress,broad=broad,vision_model=vision_model)
                         tables = cached[cache_key]
-                        scope_order = [company_scope] if company_scope else ["consolidated","standalone","unspecified"]
                         for scope in scope_order:
                             groups = [[t for t in tables if t.kind==kind and t.scope==scope and
                                        (not wanted or any(target_match(a,wanted,kind,fiscal) for a in t.periods))]
@@ -1617,13 +1769,15 @@ def validated_export(plan, docs, target, *, model, context, progress=print, on_a
                             company_scope = scope
                             completed = True
                             break
-                        if completed:
+                        if completed or (allow_partial and all((best_scope(),kind) in verified_groups for kind in plan.statements)):
                             break
                         raise StatementValidationError("Requested periods, statement set or scope not present in one filing.")
-                    except StatementValidationError as error:
+                    except (StatementValidationError,PlanningError) as error:
+                        if isinstance(error,PlanningError) and not (allow_partial and verified_groups):
+                            raise
                         errors.append(f"{p['source']}: {error}")
                         progress(f"Statement recovery: {error}")
-                if completed:
+                if completed or (allow_partial and all((best_scope(),kind) in verified_groups for kind in plan.statements)):
                     break
             if not completed and wanted:
                 # Some exchange filings provide the statements in separate
@@ -1641,10 +1795,35 @@ def validated_export(plan, docs, target, *, model, context, progress=print, on_a
                     company_scope = scope
                     completed = True
                     break
+            if not completed and allow_partial:
+                chosen=best_scope()
+                groups={kind:verified_groups[(chosen,kind)] for kind in plan.statements if (chosen,kind) in verified_groups}
+                if chosen=="unspecified" and groups:
+                    # Unknown scope does not establish comparability across
+                    # separate filings. Keep the largest single-filing set.
+                    paths=[group[0].page["path"] for group,_ in groups.values()]
+                    path=max(paths,key=paths.count)
+                    groups={kind:(group,checks) for kind,(group,checks) in groups.items() if group[0].page["path"]==path}
+                for group,checks in groups.values():
+                    for table in group:
+                        columns=[i for i,a in enumerate(table.periods)
+                                 if not explicit or not wanted or target_match(a,wanted,table.kind,fiscal)]
+                        selected.append((table,columns))
+                    audit.extend(checks)
+                if groups:
+                    company_scope=chosen
+                missing=[kind for kind in plan.statements if kind not in groups]
+                omissions.extend(dict(company=company,period=wanted or "Requested filing",statement=kind,
+                                      reason="No independently validated statement found for this period in the eligible indexed filings.")
+                                 for kind in missing)
+                progress(f"Available statements for {company} {wanted or 'requested filing'}: {len(groups)}/{len(plan.statements)}")
+                completed=True
             if not completed:
                 detail = "\n".join(dict.fromkeys([*errors[:2], *errors[-4:]]))
                 raise StatementValidationError(f"No validated workbook created for {company} {wanted or 'requested filing'}. "
                                                f"The requested statements must be independently readable and reconcile.\n{detail}")
+    if not selected:
+        raise StatementValidationError("No independently validated requested financial statement was found in the eligible indexed filings.")
     # Deduplicate shared comparative columns and the same statement in repeated requests.
     unique = {}
     for table,columns in selected:
@@ -1659,7 +1838,13 @@ def validated_export(plan, docs, target, *, model, context, progress=print, on_a
         if digest(Path(path))!=checksum:
             raise StatementValidationError(f"Source changed during export: {Path(path).name}.")
     if on_audit:
+        if omissions:
+            names={"balance_sheet":"Balance Sheet","income_statement":"Income Statement","cash_flow":"Cash Flow Statement"}
+            on_audit("### Export coverage\nExported only the independently validated statements, as requested. "
+                     "The following were not exported; no figures were estimated or substituted:\n"+
+                     "\n".join(f"- {item['company']} {item['period']}: {names[item['statement']]} — {item['reason']}"
+                               for item in omissions))
         on_audit("### Validated financial statement sources\n" + "\n".join(dict.fromkeys(f"- {reference(t.page)}" for t,_ in selected)))
         on_audit(f"{len(audit)} source-column accounting reconciliations passed within printed rounding precision.")
     return write_validated_statements(target, plan.statements, selected, audit,
-                                      requested_periods=display_periods,existing_workbook=existing_workbook)
+                                      requested_periods=display_periods,existing_workbook=existing_workbook,omissions=omissions)

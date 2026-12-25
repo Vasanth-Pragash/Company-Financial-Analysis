@@ -11,7 +11,7 @@ from rag_v3.layout import grid_rows
 from rag_v3.query_plan import QueryPlan
 from rag_v3.statement_export import (StatementValidationError, parse_table, target_match,
                                      validate_statement, validated_export, eligible_statement_sources,
-                                     native_statement_manifest)
+                                     native_statement_manifest, review_source_manifest)
 from rag_v3.store import digest, ROOT, DATABASE, ingest, pages
 from rag_v3.query import answer_question
 from test import model_response, planned_call
@@ -288,6 +288,104 @@ class StatementExportTests(unittest.TestCase):
                 self.assertEqual(row[1],27534.71)
                 self.assertIn('p. 47',row[2])
             finally: book.close()
+
+    @unittest.skipUnless((ROOT/'AUROPHARMA_documents'/'Aurobindo Pharma Investor Presentation Q1 FY26.pdf').exists()
+                         and DATABASE.exists(),'Local Aurobindo quarterly presentation required')
+    def test_real_aurobindo_quarterly_partial_export(self):
+        # Exact user query that previously failed: the P&L is independently
+        # validated, the balance sheet and cash flow are not fabricated.
+        question="Give me AUROPHARMAs Q1 FY26 financial statements(all three or whats possible) in an excel."
+        with tempfile.TemporaryDirectory() as folder:
+            destination=Path(folder)/'AUROPHARMA_Q1.xlsx'
+            messages=[]
+            with patch('rag_v3.statement_export.request_json',side_effect=AssertionError('No unnecessary model recovery for unavailable statements')):
+                result=planned_call(answer_question,question,model_response(['AUROPHARMA'],statements=KINDS,export=True),
+                                    export_destination=destination,show_retrieval=False,on_audit=messages.append)
+            self.assertEqual(result,destination)
+            book=load_workbook(result,data_only=True)
+            try:
+                self.assertEqual(book.sheetnames,['Income Statement','Source Cells','Checks','Export Coverage'])
+                ws=book['Income Statement']
+                self.assertIn('Condensed statement as published',ws['A2'].value)
+                self.assertEqual([c.value for c in ws[3]],['Line item','Q1 FY2026','Source (file and page)'])
+                rows={r[0]:r for r in ws.iter_rows(min_row=4,values_only=True)}
+                self.assertEqual(len(rows),17)
+                self.assertEqual(rows['Revenue from Operations'][1],7868)
+                self.assertEqual(rows['Gross Margin (%)'][1],58.8)
+                self.assertEqual(rows['Overheads'][1],-3025)
+                self.assertEqual(rows['EBITDA (before Forex and Other Income)'][1],1603)
+                self.assertEqual(rows['Profit after Tax'][1],824)
+                self.assertEqual(rows['Reported EPS (INR per share)'][1],14.2)
+                self.assertEqual({r[2] for r in rows.values()},{'Aurobindo Pharma Investor Presentation Q1 FY26.pdf, p. 15'})
+                checkrows=list(book['Checks'].iter_rows(min_row=4,values_only=True))
+                self.assertEqual(len(checkrows),6)
+                self.assertTrue(all(r[8]=='PASS' for r in checkrows))
+                self.assertEqual({r[2] for r in book['Export Coverage'].iter_rows(min_row=4,values_only=True)},
+                                 {'Balance Sheet','Cash Flow'})
+                self.assertTrue(any(m.startswith('### Export coverage') for m in messages))
+            finally:
+                book.close()
+
+    def test_manifest_review_retries_impossible_omission(self):
+        table,spec,grid,page=make_table('income_statement',INCOME)
+        contradictions={'complete':False,'reason':'Row 5 is omitted','omitted_rows':[{'grid':1,'row':5}]}
+        accepted={'complete':True,'reason':'All financial rows included','omitted_rows':[]}
+        with patch('rag_v3.statement_export.request_json',side_effect=[contradictions,accepted]) as reviewer:
+            review_source_manifest(None,'test',16384,[spec],[grid],['income_statement'],None)
+            self.assertEqual(reviewer.call_count,2)
+            self.assertIn(5,reviewer.call_args.args[-1]['membership'][0]['included_rows'])
+        # A genuine rejection cannot be overridden by the retry.
+        with patch('rag_v3.statement_export.request_json',return_value=contradictions):
+            with self.assertRaises(StatementValidationError):
+                review_source_manifest(None,'test',16384,[spec],[grid],['income_statement'],None)
+
+    def test_partial_export_requires_explicit_consent(self):
+        # Source is deliberately limited to one statement. The same request
+        # without permission for partial results must still fail closed.
+        file=Path('test-presentation.pdf')
+        page=dict(company='TEST',source=file.name,path=str(file),page=1,fiscal_end=3,
+                  verified_document_type='presentation',reporting_period='Q1 FY2026',digest='test',body='',location='p. 1')
+        table=make_table('income_statement',INCOME)[0]
+        table.page=page; table.periods=['Q1 FY2026','Q1 FY2025']
+        for permitted in (False,True):
+            phrase=' (all three or what is possible)' if permitted else ''
+            plan=QueryPlan('Export financial statements Q1 FY2026'+phrase,['TEST'],[],['Q1 FY2026'],KINDS,None,[],None,None,False,False,False)
+            with tempfile.TemporaryDirectory() as folder:
+                target=Path(folder)/'test.xlsx'
+                with patch('rag_v3.statement_export.read_tables',return_value=[table]), \
+                     patch('rag_v3.statement_export.digest',return_value='test'), \
+                     patch('rag_v3.statement_export.request_json',return_value={'complete':True,'checks':CHECKS['income_statement']}):
+                    if permitted:
+                        self.assertEqual(validated_export(plan,[page],target,model='test',context=16384,progress=lambda _:None),target)
+                        self.assertTrue(target.exists())
+                    else:
+                        with self.assertRaises(StatementValidationError):
+                            validated_export(plan,[page],target,model='test',context=16384,progress=lambda _:None)
+                        self.assertFalse(target.exists())
+
+    @unittest.skipUnless(DATABASE.exists(),'Local indexed quarterly presentations required')
+    def test_real_aurobindo_quarterly_income_layout_changes(self):
+        # Earlier reports print positive expenses, later reports use signed
+        # expenses and sometimes an adjusted operating EBITDA subtotal.
+        examples=['Q1 FY24','Q1 FY26','Q1 FY27','Q2 FY27']
+        with tempfile.TemporaryDirectory() as folder:
+            for text in examples:
+                source=ROOT/'AUROPHARMA_documents'/f'Aurobindo Pharma Investor Presentation {text}.pdf'
+                if not source.exists():
+                    continue
+                with self.subTest(period=text):
+                    target=Path(folder)/(text+'.xlsx')
+                    with patch('rag_v3.statement_export.request_json',side_effect=AssertionError('Clearly published statements should reconcile natively')):
+                        result=planned_call(answer_question,f'Export Aurobindo Pharma income statement for {text} to Excel',
+                                            model_response(['AUROPHARMA'],statements=['income_statement'],export=True),
+                                            export_destination=target,show_retrieval=False)
+                    book=load_workbook(result,data_only=True)
+                    try:
+                        self.assertEqual(book.sheetnames,['Income Statement','Source Cells','Checks'])
+                        self.assertEqual({r[11].split(', p.')[0] for r in book['Source Cells'].iter_rows(min_row=4,values_only=True)},
+                                         {source.name})
+                    finally:
+                        book.close()
 
     @unittest.skipUnless(DATABASE.exists(),'Local indexed reports required')
     def test_real_latest_annual_statements_across_industries(self):

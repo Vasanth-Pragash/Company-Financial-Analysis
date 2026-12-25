@@ -373,7 +373,7 @@ def cited_sources(record):
     return "\n".join(f"{', '.join(periods)}: {citation}" for citation, periods in groups.items())
 
 
-def statement_sheet(book, name, company, unit, periods, rows, basis):
+def statement_sheet(book, name, company, unit, periods, rows, basis, *, condensed=False):
     """Clean, conventional financial-statement view; audit detail lives elsewhere."""
     from openpyxl.styles import Border, Side
     ws = book.create_sheet(name)
@@ -386,7 +386,7 @@ def statement_sheet(book, name, company, unit, periods, rows, basis):
     write_row(ws, [f"{company} - {name}"], bold=True, height=24)
     ws["A1"].font = Font(name="Calibri", size=16, bold=True, color="142F49")
     account_label = f" ({basis.title()} accounts)" if basis != "unspecified" else ""
-    write_row(ws, [f"Amounts in {unit}{account_label}"], height=19)
+    write_row(ws, [f"Amounts in {unit}{account_label}"+(" | Condensed statement as published" if condensed else "")], height=19)
     write_row(ws, ["Line item", *periods, "Source (file and page)"], fill="142F49", color="FFFFFF", bold=True, height=24)
     for cell in ws[3][1:]:
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -415,7 +415,7 @@ SOURCE_HEADERS = ["Company", "Statement", "Line item", "Period", "Printed headin
 CHECK_HEADERS = ["Company", "Statement", "Period", "Check", "Reported", "Recomputed", "Difference", "Rounding tolerance", "Result", "Source (file and page/row)", "Source equation"]
 
 
-def write_validated_statements(path, kinds, tables, audit, *, requested_periods=(), existing_workbook=None):
+def write_validated_statements(path, kinds, tables, audit, *, requested_periods=(), existing_workbook=None, omissions=()):
     """Write chronological statements, optionally extending an analyst's workbook."""
     from io import BytesIO
     from collections import defaultdict
@@ -432,13 +432,16 @@ def write_validated_statements(path, kinds, tables, audit, *, requested_periods=
         for company in companies:
             selected = [(t, cols) for t, cols in tables if t.kind == kind and t.page["company"] == company]
             if not selected:
+                if omissions:
+                    continue  # Explicit partial request; missing tabs are listed in Export Coverage.
                 raise LookupError(f"Missing validated {NAMES[kind]} for {company}.")
             bases = {t.scope for t, _ in selected}
             if len(bases) != 1:
                 raise LookupError("Standalone and consolidated accounts cannot be mixed in one statement.")
             periods, rows, unit = statement_matrix(selected, requested_periods)
             name = NAMES[kind] if len(companies) == 1 else f"{company[:12]} {NAMES[kind]}"[:31]
-            ws = statement_sheet(book, name, company, unit, periods, rows, next(iter(bases)))
+            ws = statement_sheet(book, name, company, unit, periods, rows, next(iter(bases)),
+                                 condensed=any(getattr(table,"condensed",False) for table,_ in selected))
             for record in rows:
                 r = record["workbook_row"]
                 expected.append((name, r, len(periods)+2, cited_sources(record) or None))
@@ -467,6 +470,20 @@ def write_validated_statements(path, kinds, tables, audit, *, requested_periods=
         expected.extend((ws.title,ws.max_row,c,value) for c,value in enumerate(row,1))
     if existing_workbook:
         book, expected = extend_statement_workbook(existing_workbook, book, expected, companies, tables, target)
+    if omissions:
+        # Add coverage after workbook extension so new omissions are also
+        # visible when appending to a previously saved analyst workbook.
+        name="Export Coverage"
+        suffix=2
+        while name in book.sheetnames:
+            name=f"Export Coverage {suffix}"
+            suffix+=1
+        ws=sheet(book,name,"Requested statements not exported. No values were assumed or substituted.",
+                 ["Company","Period","Statement","Status","Reason"],[18,20,25,18,90])
+        for item in omissions:
+            row=[item["company"],item["period"],NAMES[item["statement"]],"Not exported",item["reason"]]
+            write_row(ws,row,height=34)
+            expected.extend((ws.title,ws.max_row,c,value) for c,value in enumerate(row,1))
     # Verify the actual saved workbook, not merely the in-memory values.
     buffer = BytesIO()
     book.save(buffer)
