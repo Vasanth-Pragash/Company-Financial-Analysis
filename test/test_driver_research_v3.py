@@ -55,8 +55,9 @@ class DriverResearchTests(unittest.TestCase):
         self.assertIn("3.00%",answer)
         self.assertIn("2.00%",answer)
         self.assertNotIn("No evidence for BETA",answer)
-        self.assertIn("ALPHA Earnings Call Q2 FY26.txt",answer)
-        self.assertIn("BETA Earnings Call Q2 FY26.txt",answer)
+        self.assertIn("Analysis incomplete",answer)
+        self.assertIn("ALPHA Earnings Call Q2 FY26.txt","\n".join(details))
+        self.assertIn("BETA Earnings Call Q2 FY26.txt","\n".join(details))
         self.assertNotIn("obsolete production line",answer)
         self.assertTrue(any("Simulated length limit" in detail for detail in details))
 
@@ -105,24 +106,24 @@ class DriverResearchTests(unittest.TestCase):
         self.assertIn("BETA maintained",text)
         synthesizer.return_value.chat.side_effect = lambda **kwargs:{"message":{"content":"Both discuss maintenance. " + refs["ALPHA"] + " " + refs["BETA"]}}
         text = answer_question(q,db=self.db,show_retrieval=False)
-        self.assertIn("Commonalities and differences",text)
+        self.assertIn("Comparative assessment",text)
         self.assertIn("Both discuss maintenance",text)
-        self.assertIn("ALPHA maintained",text)
-        self.assertIn("BETA maintained",text)
+        self.assertNotIn("ALPHA maintained",text)
+        self.assertNotIn("BETA maintained",text)
 
 
 @unittest.skipUnless(DATABASE.exists() and (ROOT/"KVB_documents"/"KYB Earnings Call Q1 FY26.pdf").exists(),"Local bank reports required")
 class RealDriverEvidence(unittest.TestCase):
     def test_actual_saved_cross_company_question_without_generation(self):
         frames = []
+        audit = []
         answer = planned_call(answer_question,"What are the key factors that influenced the NIM figures for KVB on a quarter-to-quarter basis during Q1-Q4 2026? Are these factors the same as those that affected CUB during the same period, and what are the commonalities or differences?",
                                  model_response(["KVB","CUB"],["nim"],research=["NIM drivers, management commentary on cost of funds and lag in reduction of deposit rates"]),
-                                 show_retrieval=False,on_data=frames.append)
+                                 show_retrieval=False,on_data=frames.append,on_audit=audit.append)
         self.assertEqual(frames[0].base.notna().sum(),8)
-        self.assertIn("lag in reduction",answer)
-        self.assertIn("cost of funds",answer)
+        self.assertIn("Analysis incomplete",answer)
         for quarter in range(1,5):
-            self.assertIn(f"KYB Earnings Call Q{quarter} FY26.pdf",answer)
+            self.assertIn(f"KYB Earnings Call Q{quarter} FY26.pdf","\n".join(audit))
         self.assertNotIn("Annual Report 2022",answer)
 
 

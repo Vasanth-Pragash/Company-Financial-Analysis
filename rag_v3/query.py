@@ -28,16 +28,13 @@ from .query_plan import (
     contains,
     document_periods,
     file_type,
-    missing_facets,
     period_sort,
     plan_question,
     require_model,
     query_periods,
-    question_parts,
 )
-from .reader import citations_in, read_evidence, reference, SYSTEM
-from .research_evidence import (brief_markdown, driver_excerpts, research_brief, estimate_tokens, token_batches,
-                               research_series, research_table_markdown)
+from .reader import citations_in, read_evidence, reference, ResearchEvidenceUnavailable, SYSTEM
+from .research_evidence import (estimate_tokens, token_batches, research_series, research_table_markdown)
 from .retrieval import local_reranker, Retriever, tasks_for
 from .store import DATABASE, pages as read_pages
 
@@ -301,6 +298,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
             if on_data is not None:
                 on_data(frame)
     notes = []
+    incomplete = {}
     # Keep the focused question list itself within context, as well as the
     # source pages. Wide multi-year research may need several map calls per
     # company. No subquestion is discarded to meet a model context limit.
@@ -335,7 +333,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
         subquestions = list(dict.fromkeys(s["task"].facet or s["task"].question.split(". Research objective:",1)[0] for s in group))
         local_questions = [local_objective(q,plan) for q in subquestions]
         targets = list(dict.fromkeys(s["task"].period for s in group if s["task"].period))
-        time_scope = ", ".join(targets) or "the requested or latest available periods"
+        time_scope = ", ".join(plan.periods or targets) or "the requested or latest available periods"
         focused = (f"Analyze ONLY {company}, using only its evidence. This is an independent company reading; "
                    "peer comparison takes place later. Do not assess whether other companies have evidence.\n"
                    f"Research objective: {local_objective(question,plan)}\nReporting periods to investigate: {time_scope}\n"
@@ -374,87 +372,54 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                       "Other requested evidence, including numerical business breakdowns not covered by those results, still needs to be read and cited. "
                       "Explain causes only where requested and supported; label hypotheses. Unresolved values remain review-only.")
         guard += f" Discuss only {company}; never claim that another company's figures or reports are missing. Separate actual results from guidance and forecast."
+        absent = [date for date in plan.periods if date not in targets]
+        if absent:
+            guard += " No pages were selected for the following requested periods: " + ", ".join(absent) + ". Explain the coverage gap without declaring the figures undisclosed."
         progress(f"Reading {company}: {len(subquestions)} subquestions, {len(selected)} pages")
         answer = ""
         reason = "Model did not identify sufficient cited commentary."
+        evidence_unavailable = False
         try:
             answer = read_evidence(focused,selected,vision=vision,model=reader_model,
                                    context=context,overflow=overflow,progress=progress,
-                                   task_suffix=guard,research_mode=broad_research,on_audit=on_audit)
+                                   task_suffix=guard,research_mode=True,on_audit=on_audit)
             if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
                 reason = "Model response lacked valid company-scoped citations."
                 answer = ""
+        except ResearchEvidenceUnavailable as error:
+            evidence_unavailable = True
+            reason = str(error)
         except Exception as error:
             if overflow == "raise" and isinstance(error, ValueError):
                 raise
             progress(f"Local source reading failed ({type(error).__name__}: {error})")
             reason = f"Local source reading failed ({type(error).__name__}): {str(error)[:400]}"
             answer = ""
-        # A cited, partial answer is still useful. A disclosure gap in one
-        # period or metric must never erase the remaining evidence.
-        denied_evidence = not citations_in(answer) and bool(re.search(r"\bno (?:direct |supporting |relevant )?evidence\b",answer,re.I))
-        if not answer or denied_evidence:
-            # A failed model call is not a finding of absent evidence. A
-            # deterministic excerpt from a contemporary verified source remains
-            # useful even when generation is unavailable or length-limited.
-            if broad_research:
-                # Never duplicate a verified numeric table or surface the raw
-                # map-stage model notes in the client-facing fallback.
-                facets=[f for f in plan.research_facets if not (company in tables and f.table)]
-                sections,_=research_brief(group,facets,company,reference)
-                excerpts=brief_markdown(sections) if any(evidence for _,evidence in sections) else ""
-                if resolved is not None:
-                    drivers=driver_excerpts(company,selected,plan.metrics,plan.periods,resolved)
-                    if drivers:
-                        excerpts += "\n\n**Period-specific source commentary:**\n\n"+drivers
+        # Retrieval, disclosure and successful synthesis are three different
+        # things. Never substitute transcript fragments or internal notes for
+        # a failed answer; the original pages and notes are in the source audit.
+        if not answer:
+            dates = ", ".join(plan.periods or targets) or "the requested reporting period"
+            answer = f"**Analysis incomplete for {company} ({dates}).** "
+            if evidence_unavailable:
+                answer += "The retrieved material did not establish the requested information."
             else:
-                excerpts = driver_excerpts(company,selected,plan.metrics,plan.periods,resolved)
-            if excerpts:
-                if denied_evidence:
-                    reason = "Model claimed evidence was absent despite relevant source commentary."
-                    answer = ""
-                answer = (answer+"\n\n" if answer else
-                          "**Model analysis incomplete.** These retrieved source excerpts are provided for verification, not as a completed model interpretation.\n\n") + (excerpts if broad_research else
-                    "**Relevant source commentary** (direct excerpts; the filing period is shown, not an inferred causal attribution):\n\n"+excerpts)
-            elif not answer:
-                answer = "The model analysis could not be completed; this does not establish that the retrieved reports lack evidence. Inspect the cited pages for further analysis."
+                answer += "Source pages were retrieved, but a reliable analytical conclusion could not be generated."
+            if company in tables or company_context[company]:
+                answer += " The validated figures provided separately remain available."
+            answer += (" The remaining requested information could not be established from this reading. "
+                       "This does not mean the company did not disclose it.")
+            incomplete[company] = answer
             if on_audit is not None:
-                detail = "Some source batches failed; successful readings were preserved." if "Partial model reading:" in answer else reason
-                on_audit(f"### {company}: source-reading status\n{detail}")
-        elif broad_research:
-            # An otherwise grounded answer is retained. Only genuinely omitted
-            # explicit facets get a focused second reading, not a full rerun.
-            explicit_parts=set(question_parts(question))
-            # Model-directed evidence searches are not mandatory answer
-            # headings. Avoid another expensive read merely because the
-            # synthesized brief uses different wording or structure.
-            expected=[f for f in plan.research_facets if f.question in subquestions and not f.model_search and f.question in explicit_parts]
-            outstanding=missing_facets(answer,expected)
-            if outstanding:
-                gaps=[s for s in group if s["task"].facet in {f.question for f in outstanding}]
-                gap_docs=unique_pages(gaps)
-                extra=""
-                if gap_docs:
-                    try:
-                        extra=read_evidence("Answer only these unanswered parts for "+company+":\n"+
-                            "\n".join(local_objective(f.question,plan) for f in outstanding),gap_docs,vision=vision,
-                            model=reader_model,context=context,overflow=overflow,progress=progress,task_suffix=guard,
-                            research_mode=True,on_audit=on_audit)
-                        if not company_answer_supported(extra,gap_docs,company,plan,verified_refs[company]):
-                            extra=""
-                    except Exception as error:
-                        progress(f"Focused coverage repair failed ({type(error).__name__}).")
-                        extra=""
-                if not extra:
-                    sections,_=research_brief(gaps,outstanding,company,reference)
-                    extra=brief_markdown(sections)
-                answer += "\n\n### Additional requested research\n"+extra
-        if company in tables and not answer:
-            answer="The reported figures are available, but a reliable analytical conclusion could not be generated."
+                on_audit(f"### {company}: source-reading status\n{reason}")
+        # A partial, cited interpretation is preferable to re-reading the
+        # reports or requiring the model to reproduce fixed research headings.
         notes.append((company,answer))
     for company in plan.companies:
         if company not in grouped:
-            notes.append((company,"No source pages were retrieved for this company under the requested scope. No conclusion can be drawn for it."))
+            unavailable = "No source pages were retrieved for this company under the requested scope. No conclusion can be drawn for it."
+            incomplete[company] = unavailable
+            notes.append((company,unavailable))
     if len(notes) == 1:
         final = notes[0][1]
     else:
@@ -485,6 +450,9 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                         if on_audit is not None:
                             on_audit("### Individual company readings\n"+final)
                         final="### Comparative assessment\n"+candidate
+                        if incomplete:
+                            final += "\n\n### Coverage limitations\n" + "\n".join(
+                                f"- {c}: {explanation}" for c,explanation in incomplete.items())
                     else:
                         final += "\n\n### Commonalities and differences\n"+candidate
             except Exception as error:
@@ -566,7 +534,7 @@ def answer_question(question, company=None, *, files=None, excel=None,
                  f"periods: {', '.join(plan.periods) or 'inferred'}; {len(docs)} eligible pages. "
                  "Model-directed plan: yes."
                  + (f" Calculation objective: {plan.calculation_request}." if plan.calculation_request else "")
-                 + (" Research: "+"; ".join(f.question for f in plan.research_facets)+"." if plan.research_facets else "")
+                 + (" Research searches:\n"+ "\n".join(f"- {f.question} | Search: {f.query}"+(f" | Numerical objective: {f.table}" if f.table else "") for f in plan.research_facets) if plan.research_facets else "")
                  + " " + " ".join(plan.notes))
     # A formula or decomposition is a different task from a reported KPI
     # lookup, even when the words in its denominator match indexed metrics.

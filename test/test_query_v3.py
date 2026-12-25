@@ -174,7 +174,8 @@ class QueryRegression(unittest.TestCase):
                             model_response(["ALPHA"], statements=["financial analysis"], research_requested=True), db=self.db)
         self.assertEqual(plan.sub_questions, [question])
         self.assertTrue(plan.narrative)
-        self.assertIn("exceptional items", plan.research_facets[0].query)
+        self.assertEqual(plan.research_facets[0].query, question)
+        self.assertTrue(plan.research_facets[0].model_search)
 
     def test_comparative_followup_preserves_omitted_peer(self):
         history = [
@@ -195,6 +196,24 @@ class QueryRegression(unittest.TestCase):
         question, _ = resolve_question("Why was ROIC higher this year for ALPHA?", history,
                                        db=self.db, model="test", api=api)
         self.assertNotIn("BETA", question)
+
+    def test_related_followup_carries_forward_user_defined_dimension(self):
+        history = [{"role":"user", "status":"complete", "content":
+                    "By product portfolio I mean what the company manufactures, not geographic revenue."},
+                   {"role":"assistant", "status":"complete", "standalone":"Analyze ALPHA's product portfolio.",
+                    "content":"Misleading prior transcript fragments.",
+                    "payload":{"audit":"### Intermediate source notes (not a completed answer)\nRaw evidence"}}]
+        api = Mock()
+        api.chat.return_value = {"message":{"content":json.dumps({
+            "question":"Analyze BETA's manufactured product portfolio, excluding geographic revenues, in Q1 FY2026.",
+            "clarification":""})}}
+        question, clarification = resolve_question("How did BETA's product portfolio evolve in Q1 FY2026?",history,
+                                                   db=self.db,model="test",api=api)
+        self.assertFalse(clarification)
+        self.assertIn("excluding geographic revenues", question)
+        self.assertIn("user-defined meanings",api.chat.call_args.kwargs["messages"][0]["content"])
+        self.assertIn("what the company manufactures",api.chat.call_args.kwargs["messages"][1]["content"])
+        self.assertNotIn("Misleading prior transcript fragments",api.chat.call_args.kwargs["messages"][1]["content"])
 
     def test_model_selects_workbook_tool_without_excel_keyword(self):
         path = self.folder / "requested.xlsx"

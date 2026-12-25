@@ -17,7 +17,7 @@ def planned_call(function, question, response, *args, **kwargs):
     planner = Mock()
     planner.chat.return_value = response
     # These tests verify the source tools rather than live model or embedding quality.
-    # A successful planner is still mandatory; failed reading preserves source excerpts.
+    # A successful planner is still mandatory; failed reading preserves the source audit.
     with patch("rag_v3.search.client", return_value=planner), \
          patch("rag_v3.retrieval.client", side_effect=ConnectionError), \
          patch("rag_v3.reader.client", side_effect=ConnectionError), \

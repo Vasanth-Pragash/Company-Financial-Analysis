@@ -1,5 +1,6 @@
 """Regression tests for multi-part, non-KPI investment research."""
 import json
+import re
 import tempfile
 import unittest
 from decimal import Decimal
@@ -8,8 +9,9 @@ from unittest.mock import Mock, patch
 
 from rag_v3 import answer_question, ingest, inspect_retrieval, plan_question
 from rag_v3.query import retrieval_run, research
-from rag_v3.reader import compact_evidence, reference, read_evidence, ResearchSynthesisError
-from rag_v3.research_evidence import (business_breakdown, estimate_tokens, token_batches,
+from rag_v3.reader import (compact_evidence, reference, read_evidence, ResearchSynthesisError,
+                          ResearchEvidenceUnavailable, render_research_reply)
+from rag_v3.research_evidence import (estimate_tokens, token_batches,
                                       research_series, research_table_markdown, series_candidates, share_observation)
 from rag_v3.retrieval import tasks_for
 from rag_v3.store import DATABASE, ROOT, digest
@@ -56,13 +58,24 @@ class OpenResearchTests(unittest.TestCase):
     def test_reader_failure_preserves_evidence_after_model_planning(self):
         with self.assertRaises(PlanningError):
             answer_question(self.question, db=self.db, llm=False, show_retrieval=False)
-        text = planned_call(answer_question,self.question,model_response(["OMEGA"],research=self.question.splitlines()),db=self.db,show_retrieval=False)
-        self.assertIn("Source-grounded research brief", text)
-        self.assertIn("OMEGA Earnings Call Q2 FY26.txt", text)
-        self.assertIn("production line", text)
+        audit = []
+        text = planned_call(answer_question,self.question,model_response(["OMEGA"],research=self.question.splitlines()),
+                            db=self.db,show_retrieval=False,on_audit=audit.append)
+        self.assertIn("Analysis incomplete", text)
+        self.assertIn("does not mean the company did not disclose it", text)
+        self.assertNotIn("production line", text)
         self.assertNotIn("Reported metric comparison", text)
-        for part in self.question.splitlines():
-            self.assertIn(part, text)
+        self.assertIn("OMEGA Earnings Call Q2 FY26.txt", "\n".join(audit))
+        self.assertLess(len(text), 500)
+
+    @patch("rag_v3.query.read_evidence", side_effect=ResearchEvidenceUnavailable("No relevant passages"))
+    def test_insufficient_disclosure_has_one_clear_limitation(self, reader):
+        answer = planned_call(answer_question,self.question,model_response(["OMEGA"],research=self.question.splitlines()),
+                              db=self.db,show_retrieval=False)
+        self.assertIn("The retrieved material did not establish the requested information",answer)
+        self.assertNotIn("Search for",answer)
+        self.assertNotIn("production line",answer)
+        self.assertEqual(reader.call_count,1)
 
     @patch("rag_v3.query.read_evidence")
     @patch("rag_v3.search.client")
@@ -82,42 +95,29 @@ class OpenResearchTests(unittest.TestCase):
         self.assertIn("no evidence of product-level profit", text)
         self.assertEqual(reader.call_count, 1)
 
-    def test_revenue_subtotals_require_reconciliation(self):
-        def fact(label, value):
-            return {"label":label,"period":"Q2 FY2026","unit":"INR crore",
-                    "status":"parsed","origin":"native","reported":str(value),"base":value}
-        page = {"body":"Consolidated business performance: revenue by segment",
-                "heading":"Revenue breakdown",
-                "facts":json.dumps([fact("Total Machinery",70),fact("Total Services",30),fact("Total Revenue",100)])}
-        _, text = business_breakdown([page])
-        self.assertIn("70.0%", text)
-        self.assertIn("Revenue is not product-level profit", text)
-        page["facts"] = json.dumps([fact("Total Machinery",70),fact("Total Services",40),fact("Total Revenue",100)])
-        _, text = business_breakdown([page])
-        self.assertNotIn("Largest disclosed revenue subtotal", text)
-        page["facts"] = json.dumps([dict(fact("Total Machinery",70),header_line=3),
-                                    dict(fact("Total Services",30),header_line=3),
-                                    dict(fact("Total Revenue",100),header_line=9)])
-        self.assertIsNone(business_breakdown([page]))
-
     @patch("rag_v3.query.read_evidence")
     @patch("rag_v3.search.client")
-    def test_missing_question_repairs_only_that_facet(self, planner, reader):
+    def test_partial_answer_keeps_model_limitations_without_heading_repairs(self, planner, reader):
         planner.return_value.chat.return_value = model_response(["OMEGA"],research=self.question.splitlines())
         def response(question, docs, **kwargs):
-            citation = reference(docs[0])
-            if "Answer only these unanswered parts" in question:
-                self.assertIn("risks you see", question)
-                self.assertNotIn("alpha drivers", question)
-                return f"Input costs and customer concentration are downside risks. {citation}"
-            return (f"### 1. Alpha drivers\nAutomation may increase efficiency. {citation}\n"
-                    f"### 2. Revenue mix\nMachinery leads disclosed sales. {citation}")
+            return (f"Automation may increase efficiency. {reference(docs[0])}\n\n"
+                    "**Limitations:** Product-level profit and valuation impact were not established.")
         reader.side_effect = response
         with patch("rag_v3.query.retrieval_run", side_effect=lambda *a, **kw: retrieval_run(*a, **dict(kw, llm=False))):
             text = answer_question(self.question, db=self.db, show_retrieval=False)
-        self.assertEqual(reader.call_count, 2)
-        self.assertIn("Automation may increase efficiency", text)
-        self.assertIn("customer concentration are downside risks", text)
+        self.assertEqual(reader.call_count, 1)
+        self.assertIn("Product-level profit and valuation impact were not established", text)
+        self.assertNotIn("Additional requested research", text)
+
+    def test_completed_model_reply_expands_only_valid_source_ids(self):
+        aliases = {"[S1]":"[OMEGA | report.pdf | p. 3]", "[S2]":"[OMEGA | report.pdf | p. 4]"}
+        raw=json.dumps({"answer":"Revenue increased. [S1, S2]","limitations":"Product profit was not recovered."})
+        text=render_research_reply(raw,aliases)
+        self.assertIn(aliases["[S1]"],text)
+        self.assertIn(aliases["[S2]"],text)
+        self.assertIn("Product profit was not recovered",text)
+        with self.assertRaises(ResearchSynthesisError):
+            render_research_reply(json.dumps({"answer":"Unsupported. [S1] [S99]"}),aliases)
 
     def test_context_packing_preserves_every_text_chunk(self):
         label = "[OMEGA | report.pdf | p. 3]"
@@ -197,15 +197,15 @@ class OpenResearchTests(unittest.TestCase):
             def respond(**kwargs):
                 prompt=kwargs["messages"][1]["content"]
                 if "This is evidence extraction" in prompt:
-                    cited=next(reference(p) for p in docs if reference(p) in prompt)
-                    return {"message":{"content":"- Intermediate fact about production. "+cited}}
+                    return {"message":{"content":json.dumps({"selected":["E1","invented-id"]})}}
                 raise RuntimeError("Simulated synthesis failure")
             api.chat.side_effect=respond
             audit=[]
             with self.assertRaises(ResearchSynthesisError):
                 read_evidence("How did production evolve?",docs,context=8192,research_mode=True,
                               progress=lambda *_:None,on_audit=audit.append)
-            self.assertTrue(any("Intermediate source notes" in detail and "Intermediate fact" in detail for detail in audit))
+            self.assertTrue(any("Intermediate source notes" in detail and "Discussion of machinery production" in detail for detail in audit))
+            self.assertTrue(any("Synthesis failure" in detail for detail in audit))
 
     @patch("rag_v3.reader.client")
     @patch("rag_v3.query.read_evidence")
@@ -222,9 +222,9 @@ class OpenResearchTests(unittest.TestCase):
         reader.return_value = f"Reported investment in production; additional return data is not disclosed. {citation}"
         client.return_value.chat.return_value = {"message":{"content":f"OMEGA has a documented investment initiative. {citation} PEER cannot be assessed."}}
         result = research(plan.question,r,model="test",context=16384,overflow="batch",progress=lambda *_:None)
-        self.assertIn("### PEER",result)
+        self.assertIn("Coverage limitations",result)
         self.assertIn("No source pages were retrieved",result)
-        self.assertIn("Commonalities and differences",result)
+        self.assertIn("Comparative assessment",result)
         self.assertIn("PEER cannot be assessed",result)
 
 
@@ -325,12 +325,71 @@ class ActualAurobindoResearch(unittest.TestCase):
         self.assertEqual(len(result["selections"]), 3)
         pages = {p["page_id"] for s in result["selections"] for p in s["pages"]}
         self.assertLessEqual(len(pages), 24)
-        answer = planned_call(answer_question,QUESTION,model_response(["AUROPHARMA"],research=QUESTION.splitlines()),db=DATABASE,top_k=8,show_retrieval=False)
-        self.assertIn("Total Formulations: 9,102", answer)
-        self.assertIn("88.7%", answer)
-        self.assertIn("Revenue is not product-level profit", answer)
-        self.assertIn("Q2 FY27", answer)
+        audit=[]
+        answer = planned_call(answer_question,QUESTION,model_response(["AUROPHARMA"],research=QUESTION.splitlines()),
+                              db=DATABASE,top_k=8,show_retrieval=False,on_audit=audit.append)
+        self.assertIn("Analysis incomplete", answer)
+        self.assertIn("Retrieved source pages", "\n".join(audit))
+        self.assertNotIn("Search for", answer)
         self.assertNotIn("Reported metric comparison", answer)
+
+
+@unittest.skipUnless(DATABASE.exists() and (ROOT/"SUNPHARMA_documents").exists(), "Local Sun Pharma index required")
+class ActualSunResearch(unittest.TestCase):
+    @patch("rag_v3.reader.client")
+    def test_quarterly_prose_evidence_reaches_final_synthesis(self, factory):
+        question = ("How has the product portfolio evolved for Sunpharma from Q1 - Q4 2026? "
+                    "Are these changes organic, sustainable and profitable? Or due to one off occurrences?")
+        response = model_response(["SUNPHARMA"], research_requested=True, research_searches=[
+            {"question":"How did product and service revenues change?",
+             "query":"global innovative medicines sales generic branded generics portfolio product revenue",
+             "table":"Reported product and service revenue by business type"},
+            {"question":"What drives recurring versus exceptional growth and profitability?",
+             "query":"milestone income generic competition growth EBITDA gross margin foreign exchange acquisition R&D product mix"},
+        ])
+        result = planned_call(inspect_retrieval, question, response, db=DATABASE, top_k=5, progress=lambda *_:None)
+        pages = {(p["source"],p["page"]):p for s in result["selections"] for p in s["pages"]}
+        # These values are disclosed in the earnings-call narrative, not
+        # native table cells. Verify the relevant actual pages were retrieved.
+        expected = [(1,4,"$311 million"),(2,3,"USD313 million"),(3,4,"US$423 million"),(4,3,"US$ 354 million")]
+        docs, facts = [], {}
+        for quarter,location,amount in expected:
+            page = pages[(f"Sun Pharma Earnings Call Q{quarter} FY26.pdf",location)]
+            self.assertIn(amount," ".join(page["body"].split()))
+            docs.append(page)
+            facts[reference(page)] = f"Q{quarter} FY26 innovative medicine sales: {amount}."
+        page = pages[("Sun Pharma Earnings Call Q3 FY26.pdf",3)]
+        self.assertIn("US$55 million"," ".join(page["body"].split()))
+        docs.append(page)
+        facts[reference(page)] = "Q3 FY26 included milestone income of US$55 million."
+        api = factory.return_value
+        api.show.return_value = {}
+        def respond(**kwargs):
+            prompt = kwargs["messages"][1]["content"]
+            if "This is evidence extraction" in prompt:
+                passages = re.split(r"(?m)^\[(E\d+)\]\n",prompt)
+                selected = [key for key,body in zip(passages[1::2],passages[2::2])
+                            if any(amount in " ".join(body.split()) for _,_,amount in expected)
+                            or "US$55 million" in " ".join(body.split())]
+                return {"message":{"content":json.dumps({"selected":selected})}}
+            # Verify all material quarters and exceptional income survived the
+            # map stage, then simulate the final model's citation-ID response.
+            prompt = " ".join(prompt.split())
+            for _,_,amount in expected:
+                self.assertIn(amount,prompt)
+            self.assertIn("US$55 million",prompt)
+            ids={ref:f"[S{i}]" for i,ref in enumerate(sorted(facts),1)}
+            summary = (f"Innovative medicine sales rose from $311 million in Q1 {ids[reference(docs[0])]} "
+                       f"to $354 million in Q4 {ids[reference(docs[3])]}. Q3's $423 million {ids[reference(docs[2])]} "
+                       f"must be assessed alongside $55 million milestone income {ids[reference(page)]}.")
+            return {"message":{"content":json.dumps({"answer":summary,"limitations":"Product-level profit was not established."})}}
+        api.chat.side_effect = respond
+        answer = read_evidence(question,docs,context=16384,research_mode=True,progress=lambda *_:None)
+        self.assertIn("milestone income",answer)
+        self.assertIn("Product-level profit was not established",answer)
+        self.assertIn(reference(docs[0]),answer)
+        self.assertNotIn("[S1]",answer)
+        self.assertNotIn("Search for",answer)
 
 
 if __name__ == "__main__":

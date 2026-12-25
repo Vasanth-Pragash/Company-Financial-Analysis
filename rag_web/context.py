@@ -24,7 +24,14 @@ def history_prompt(history, byte_budget=24000):
         if message.get("standalone"):
             text = message["standalone"] if message["role"] == "assistant" else text
             if message["role"] == "assistant":
-                text = "Resolved research request: " + text + "\nAnswer excerpt: " + clipped(message["content"], 1450)
+                text = "Resolved research request: " + text
+                # Older saved answers may contain failed source synthesis or
+                # raw fallback excerpts. Keep their scope, not those passages.
+                audit = message.get("payload",{}).get("audit", "")
+                failed_reading = ("### Intermediate source notes (not a completed answer)" in audit
+                                  or "### Synthesis failure" in audit or ": source-reading status\n" in audit)
+                if not failed_reading:
+                    text += "\nAnswer excerpt: " + clipped(message["content"], 1450)
         # UTF-8 bytes are a conservative proxy for the local token budget.
         excerpt = clipped(text,1900).encode("utf-8")[:max(0,remaining-80)].decode("utf-8",errors="ignore")
         remaining -= len(excerpt.encode("utf-8")) + 80
@@ -94,8 +101,11 @@ def resolve_question(question, history, *, db, model, llm=True, api=None, contex
             model=model, format="json",
             messages=[{"role":"system","content":(
                 "Resolve the latest financial research question into a standalone retrieval question. "
-                "Use the conversation only to resolve references and requested scope (companies, metrics, "
-                "periods, document type, standalone/consolidated). Do not copy previous financial values "
+                "Use the conversation to resolve references and requested scope (companies, metrics, "
+                "periods, document type, standalone/consolidated), and carry forward relevant user-defined meanings, "
+                "analytical dimensions, assumptions, exclusions, and presentation requirements. "
+                "For example if the user clarified a term, retain that meaning in later related requests even when they switch companies. "
+                "Do not carry forward an earlier model's mistaken interpretation or failed answer. Do not copy previous financial values "
                 "into the new question as facts. Preserve user-provided formulas verbatim, including signs, "
                 "operators, parentheses and definitions. Carry forward the requested calculation, company "
                 "and report scope when the user supplies a formula or answers a calculation clarification; "

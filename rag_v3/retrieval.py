@@ -11,7 +11,6 @@ from .comparison import actual_period, rule_for
 from .lookup import ALIASES, metric_name
 from .layout import statement_title
 from .query_plan import file_type, query_periods, period_sort, document_periods, search_periods
-from .query_plan import facet_kind
 from .search import chunk_groups, search_text, tokens, client, vectors, model_revision
 from .vector_index import open_index
 
@@ -121,7 +120,7 @@ class Retriever:
         return scores
 
     def direct(self, task, page):
-        if task.model_search:
+        if task.facet or task.model_search:
             # Model-selected terminology is the evidence target. Favor direct
             # headings and table labels without a sector-specific routing list.
             terms = set(tokens(task.question))
@@ -138,23 +137,6 @@ class Retriever:
                 if matched:
                     score += 12 + min(12, 3*len(matched))
             return score
-        if task.facet:
-            # Rank source *types of evidence* rather than counting ubiquitous
-            # words like revenue or valuation in unrelated accounting notes.
-            kind=facet_kind(task.facet)
-            head=re.sub(r"\s+"," ",page["heading"]+" "+page["body"][:4500]).lower()
-            if kind=="business_mix":
-                table=bool(re.search(r"\b(?:consolidated business performance|revenue\s*(?:break[ -]*up|breakdown|mix|by business|by segment|by geography)|segment (?:revenue|results|information)|business[ -]wise (?:revenue|sales|performance))\b",head))
-                if table:
-                    actual={f["label"] for f in self.facts[page["page_id"]] if f.get("status")=="parsed" and f.get("base") is not None}
-                    return 30+min(15,len(actual)*2)
-            elif kind=="risk":
-                if re.search(r"\b(?:key risks|risk factors|risk management|principal risks|material risks|risk description|risk mitigation|risk and mitigation)\b",head):
-                    return 30
-                if re.search(r"\b(?:fair value hierarchy|valuation techniques|accounting policies|estimation uncertainties)\b",head):
-                    return -8
-            elif kind=="drivers" and re.search(r"\b(?:business highlights|strategic priorit\w*|growth drivers|key business developments|performance highlights|growth strategy|business outlook)\b",head):
-                return 22
         if not task.metric:
             # Statement retrieval must prefer a real primary statement, not
             # a mention of 'balance sheet' in management commentary.

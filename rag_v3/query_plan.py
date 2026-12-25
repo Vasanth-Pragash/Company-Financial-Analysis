@@ -32,86 +32,6 @@ def topic_words(text):
     return set(re.findall(r"[a-z0-9]+",text.lower()))-stop
 
 
-def search_expansion(part):
-    expansion=[]
-    if re.search(r"\b(?:alpha|catalysts?|drivers?|growth|competitive|moat|opportunities|upside|thesis)\b",part,re.I):
-        expansion.append("business performance growth drivers strategy product mix competitive advantage margins pipeline investment management commentary")
-    if re.search(r"\b(?:product\s*lines?|products?|segments?|business units?|process|formulations?|forumulations?|geograph\w*|makes? (?:the )?most money|profitab\w*|revenue mix)\b",part,re.I):
-        expansion.append("segment revenue sales product portfolio business breakdown operating profit segment results profitability revenue contribution mix disclosed margins")
-    if re.search(r"\b(?:risks?|valuation|downside|concerns?|headwinds?|vulnerabil\w*)\b",part,re.I):
-        expansion.append("material risks regulatory exposure competition pricing demand cost capital expenditure cash flow balance sheet uncertainty risk management")
-    if re.search(r"\b(?:sustainab\w*|persist\w*|recurr\w*|repeatab\w*|one.off)\b",part,re.I):
-        expansion.append("recurring operating performance exceptional items one-time gains margin durability asset utilisation competitive risks management outlook future investment")
-    return " ".join(expansion)
-
-
-def research_facets(question, angles=()):
-    """Preserve user questions; use planner angles as search hints, not obligations.
-
-    Financial search synonyms support colloquial wording without assuming that
-    a research topic is a reported KPI or making sector-specific assumptions.
-    """
-    parts = question_parts(question)
-    hints = [[] for _ in parts]
-    original_count = len(parts)
-    for angle in dict.fromkeys(angles):
-        if angle.strip() in parts or angle.strip()==question.strip():
-            continue
-        words = topic_words(angle)
-        scores = [len(words & topic_words(part+" "+search_expansion(part))) for part in parts]
-        index = max(range(len(parts)),key=lambda i:(scores[i],-len(hints[i])))
-        if original_count>1 or scores[index]>=2:
-            hints[index].append(angle)
-        else:
-            # A single broad request may warrant independently retrieved angles.
-            parts.append(angle)
-            hints.append([])
-    return [ResearchFacet(part," ".join([part,search_expansion(part),*extras])) for part,extras in zip(parts,hints)]
-
-
-def within_business_question(question):
-    """A product/segment ranking is not a ranking of ticker-level metrics."""
-    return bool(re.search(r"\b(?:which|rank|compare|highest|lowest|most|largest|best|worst)\b",question,re.I)
-                and re.search(r"\b(?:product\s*lines?|products?|segments?|business units?|divisions?|formulations?|forumulations?|geograph\w*|channels?|brands?)\b",question,re.I))
-
-
-def facet_kind(question):
-    if re.search(r"\b(?:risks?|valuation|downside|concerns?|headwinds?|vulnerabil\w*)\b",question,re.I):
-        return "risk"
-    if within_business_question(question) or re.search(r"\b(?:revenue mix|segment revenue|revenue breakdown|profitability by)\b",question,re.I):
-        return "business_mix"
-    if re.search(r"\b(?:alpha|catalysts?|drivers?|growth|competitive|moat|opportunities|upside|thesis)\b",question,re.I):
-        return "drivers"
-    return "general"
-
-
-def missing_facets(answer,facets):
-    """Detect omitted explicit questions without requiring exact heading prose.
-
-    Numbered research sections are strongest evidence of coverage. Otherwise
-    use topic overlap as a conservative check rather than rejecting a well
-    worded answer solely because a model did not reproduce the headings.
-    """
-    if len(facets)<2:
-        return []
-    numbered={int(n) for n in re.findall(r"(?m)^\s*(?:#{1,6}\s+|\*\*)?(\d{1,2})[.)]\s+",answer)}
-    headings={int(n) for n in re.findall(r"(?m)^\s*#{1,6}\s+(\d{1,2})[.)]\s+",answer)}
-    words=topic_words(answer)
-    result=[]
-    for index,facet in enumerate(facets,1):
-        if index in numbered:
-            continue
-        if len(headings)>=2:
-            result.append(facet)
-            continue
-        specific=topic_words(facet.question)
-        hints=topic_words(search_expansion(facet.question))
-        # Give semantic paraphrases of colloquial phrasing a second route.
-        if len(specific&words)<2 and len(hints&words)<2:
-            result.append(facet)
-    return result
-
-
 # Company, period and metric planning
 
 # These aliases repair common ticker/name differences and historical filename typos.
@@ -392,10 +312,10 @@ def interpret_question(question, registry, *, model, api, context, filters):
               "For open-ended research, translate the user's colloquial concepts into the actual economic and accounting disclosures of the named industry. "
               "For example, a lender's product portfolio may mean borrower segments and lending products as shares of total advances, not a list of digital offerings; a manufacturer's portfolio may mean product sales, volumes or production lines. "
               "Distinguish the user's requested analytical dimension from other dimensions that happen to be disclosed: product/service categories are not geographic markets, distribution channels or customer regions. "
-              "For a pharmaceutical manufacturer, product/service categories may include formulations, APIs, generics, specialty, biosimilars or contract development/manufacturing; geographical revenue can explain a driver but is not the requested product mix. "
-              "Use these examples only to understand the ask; do not assume any particular company reports these labels, or that categories are mutually exclusive. "
+              "Use your understanding of each named company and industry to generate the business vocabulary. Do not assume particular product labels or mutually exclusive categories. "
               "For a portfolio or time-series trend, provide a nonempty table objective with the desired dimension, measure, and relevant product/business terms. Search for actual disclosed categories and totals, not only commentary. "
-              "Combine closely related qualitative questions into focused searches (e.g., recurring versus temporary drivers and profitability); avoid redundant searches. "
+              "Combine closely related qualitative questions into focused searches rather than independently retrieving the same pages for growth, profitability and sustainability. "
+              "Seek actual reported measures in both tables and management prose; include likely terminology for numeric disclosures, adjustments and the underlying economics in the search phrases. "
               "Separate organic volume/price/new product growth from acquired revenue, currency translation and one-off or transient effects. Distinguish actual margins/profit from management guidance; revenue growth alone does not prove profitability or sustainability. "
               "Generate separate, concrete research_searches for each materially different evidence need, using likely report headings, table labels, denominators, and management commentary terms. "
               "Do not simply repeat the user's question in query; avoid generic words, peer names, dates, and long synonym dumps. "
@@ -651,6 +571,8 @@ def plan_question(question, *, company=None, files=None, db=DATABASE, metrics=No
         or plan.page_numbers and re.search(rf"\b{visual}\b",question,re.I))
     plan.narrative = plan.narrative or plan.read_all or plan.inspect_images
     if research:
-        plan.research_facets = searches or (research_facets("\n".join(research)) if plan.metrics or plan.statements or calculation
-                                            else research_facets(question,research))
+        # Older or incomplete plans may return research questions without
+        # separate search phrases. Use those model-written questions directly;
+        # do not fall back to pre-defined topic categories or synonym lists.
+        plan.research_facets = searches or [ResearchFacet(part,part,True) for part in dict.fromkeys(research)]
     return plan
