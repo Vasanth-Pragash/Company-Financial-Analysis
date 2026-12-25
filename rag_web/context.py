@@ -3,7 +3,7 @@ import json
 import re
 
 from rag_v3.lookup import requested
-from rag_v3.query_plan import PlanningError, catalog, contains, query_periods, require_model
+from rag_v3.query_plan import PlanningError, catalog, company_mentions, contains, query_periods, require_model
 from rag_v3.search import client
 
 
@@ -33,8 +33,8 @@ def history_prompt(history, byte_budget=24000):
 
 
 def explicit_companies(question, registry):
-    return {name for name, entry in registry.items()
-            if any(contains(question, alias) for alias in entry["aliases"])}
+    exact, possible = company_mentions(question, registry)
+    return set(exact) | {names[0] for names in possible.values() if len(names)==1}
 
 
 def recent_comparison_peer(question, history, registry):
@@ -67,7 +67,11 @@ def preserves_explicit(question, rewrite, registry):
     original = requested(question)
     revised = requested(rewrite)
     original_companies = explicit_companies(question, registry)
-    return (original_companies <= explicit_companies(rewrite, registry)
+    revised_companies = explicit_companies(rewrite, registry)
+    _, possible = company_mentions(question, registry)
+    return (original_companies <= revised_companies
+            and all(contains(rewrite, word) or bool(revised_companies.intersection(keys))
+                    for word, keys in possible.items())
             and set(original["metrics"]) <= set(revised["metrics"])
             and set(original["statements"]) <= set(revised["statements"])
             and set(query_periods(question)) <= set(query_periods(rewrite))

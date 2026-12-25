@@ -6,12 +6,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from rag_v3 import answer_question, ingest, inspect_retrieval, plan_question
-from rag_v3.query import retrieval_run
+from rag_v3.query import retrieval_run, research
 from rag_v3.reader import compact_evidence, reference
 from rag_v3.research_evidence import business_breakdown, estimate_tokens, token_batches
 from rag_v3.retrieval import tasks_for
 from rag_v3.store import DATABASE, ROOT
-from rag_v3.query_plan import PlanningError
+from rag_v3.query_plan import PlanningError, document_periods, search_periods
 from test import model_response, planned_call
 
 
@@ -129,6 +129,98 @@ class OpenResearchTests(unittest.TestCase):
         _, compact = compact_evidence(page)
         self.assertEqual(compact.count("Source text."), 1)
         self.assertIn("Unique visual evidence.",compact)
+
+    def test_industry_specific_research_is_model_directed(self):
+        question = "How has OMEGA's product portfolio evolved and which lines have the best growth potential?"
+        response = model_response(["OMEGA"], research_requested=True, research_searches=[
+            {"question":"How has the manufactured product mix changed?",
+             "query":"product line production volumes machinery sales segment revenue"},
+            {"question":"What supports future product growth?",
+             "query":"factory utilisation order backlog capacity expansion margins investment"},
+        ])
+        plan = planned_call(plan_question,question,response,db=self.db)
+        self.assertTrue(plan.narrative)
+        self.assertEqual(plan.metrics,[])
+        self.assertEqual([task.question for task in tasks_for(plan)], [
+            "product line production volumes machinery sales segment revenue",
+            "factory utilisation order backlog capacity expansion margins investment",
+        ])
+        self.assertTrue(all(task.model_search for task in tasks_for(plan)))
+
+    def test_unconfirmed_filing_period_is_only_a_search_hint(self):
+        page = {"source":"OMEGA Investor Presentation Q1 FY26.pdf", "verified_document_type":"presentation",
+                "reporting_period":""}
+        self.assertEqual(document_periods(page), [])
+        self.assertEqual(search_periods(page), ["Q1 FY2026"])
+        page["reporting_period"] = "Q2 FY2026"
+        self.assertEqual(search_periods(page), ["Q2 FY2026"])
+
+    @patch("rag_v3.reader.client")
+    @patch("rag_v3.query.read_evidence")
+    def test_partial_comparison_keeps_unavailable_company_and_synthesizes(self, reader, client):
+        plan = planned_call(plan_question,"Compare OMEGA's growth potential with another company",model_response(
+            ["OMEGA"], research=["Growth prospects"]),db=self.db)
+        # Simulate a requested peer with no permitted or available source pages.
+        from rag_v3.query import collect_documents
+        docs = collect_documents(plan,self.db)
+        plan.companies.append("PEER")
+        r = retrieval_run(plan,docs,db=self.db,llm=False,top_files=2,top_k=2,embed_model="unused",
+            vector_backend="chroma",progress=lambda *_:None,rerank_model=None)
+        citation = reference(docs[0])
+        reader.return_value = f"Reported investment in production; additional return data is not disclosed. {citation}"
+        client.return_value.chat.return_value = {"message":{"content":f"OMEGA has a documented investment initiative. {citation} PEER cannot be assessed."}}
+        result = research(plan.question,r,model="test",context=16384,overflow="batch",progress=lambda *_:None)
+        self.assertIn("### PEER",result)
+        self.assertIn("No source pages were retrieved",result)
+        self.assertIn("Commonalities and differences",result)
+        self.assertIn("PEER cannot be assessed",result)
+
+
+BANK_QUESTION = ("How has the product portfolio for ICICI, CUB and KVB evolved over Q1-Q4 2026? "
+                 "Which has the most potential for organic growth and a good ROIC?")
+BANK_SEARCHES = [
+    {"question":"How did the loan book mix evolve by quarter?",
+     "query":"loan book composition advances portfolio sectoral deployment retail corporate commercial mortgages credit cards gold loans gross advances mix"},
+    {"question":"What supports organic growth and capital returns?",
+     "query":"advances growth loan growth ROA ROE return on assets return on equity net interest margin credit cost capital adequacy management outlook"},
+]
+
+
+@unittest.skipUnless(DATABASE.exists() and (ROOT/"ICICIBANK_documents").exists(),"Local bank index required")
+class ActualBankPortfolioResearch(unittest.TestCase):
+    def test_exact_question_preserves_all_banks_and_retrieves_quarterly_mix(self):
+        response = model_response(["ICICIBANK","CUB","KVB"], research_requested=True,
+                                  research_searches=BANK_SEARCHES)
+        result = planned_call(inspect_retrieval,BANK_QUESTION,response,db=DATABASE,top_k=5,
+                              progress=lambda *_:None)
+        plan = result["plan"]
+        self.assertEqual(set(plan.companies), {"ICICIBANK","CUB","KVB"})
+        self.assertEqual(plan.periods, [f"Q{i} FY2026" for i in range(1,5)])
+        mixes = [s for s in result["selections"] if s["task"].facet==BANK_SEARCHES[0]["question"]]
+        self.assertEqual(len(mixes),12)
+        for selection in mixes:
+            task = selection["task"]
+            self.assertTrue(selection["pages"])
+            self.assertTrue(all(p["company"]==task.company for p in selection["pages"]))
+            self.assertTrue(any(task.period in search_periods(p) for p in selection["pages"]))
+            self.assertTrue(any(any(word in p["heading"].lower() for word in ("portfolio","loan book","advances"))
+                                for p in selection["pages"]))
+        self.assertNotIn("ICICI_Lombard",plan.companies)
+
+    def test_omitted_ambiguous_company_gets_model_resolution(self):
+        api = Mock()
+        api.chat.side_effect = [model_response(["CUB","KVB"],research=["Loan mix"]),
+                               model_response(["ICICI Bank","CUB","KVB"],research=["Loan mix"])]
+        plan = plan_question(BANK_QUESTION,db=DATABASE,api=api)
+        self.assertEqual(set(plan.companies), {"ICICIBANK","CUB","KVB"})
+        self.assertEqual(api.chat.call_count,2)
+
+    def test_unresolved_abbreviation_is_not_silently_omitted(self):
+        api = Mock()
+        api.chat.return_value = model_response(["CUB","KVB"],research=["Loan mix"])
+        plan = plan_question(BANK_QUESTION,db=DATABASE,api=api)
+        self.assertEqual(set(plan.companies), {"CUB","KVB"})
+        self.assertTrue(any("No unambiguous company match for ICICI" in note for note in plan.notes))
 
 
 @unittest.skipUnless(DATABASE.exists() and (ROOT/"AUROPHARMA_documents").exists(),"Local Aurobindo index required")

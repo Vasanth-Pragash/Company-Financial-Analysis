@@ -211,6 +211,24 @@ def research_brief(selections,facets,company,reference):
             if not checked[path]:
                 continue
             eligible.append(page)
+        if facet.model_search:
+            # A model-directed query is not a predefined business/revenue
+            # category. Preserve the strongest original excerpt for each
+            # requested period rather than replacing the time series with
+            # two generic extracts from the newest or oldest filing.
+            for period in dict.fromkeys(s["task"].period for s in matching):
+                period_ids = {p["page_id"] for s in matching if s["task"].period==period for p in s["pages"]}
+                candidates = [p for p in eligible if p["page_id"] in period_ids]
+                ranked = excerpt_scores(candidates, facet.query, "general", block_cache)
+                if ranked:
+                    _,page,passage = ranked[0]
+                    prefix = f"Search for {period}: " if period else ""
+                    evidence.append(f"- {prefix}{clean_text(passage)} {reference(page)}")
+                    selected[page["page_id"]]=page
+                elif period:
+                    evidence.append(f"- {period}: no sufficiently relevant original passage recovered; disclosure may still exist.")
+            sections.append((facet.question,evidence))
+            continue
         kind=facet_kind(facet.question)
         if kind=="business_mix":
             table=business_breakdown(eligible)

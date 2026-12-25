@@ -35,8 +35,8 @@ from .query_plan import (
     query_periods,
     question_parts,
 )
-from .reader import batches, citations_in, read_evidence, reference, SYSTEM
-from .research_evidence import brief_markdown, driver_excerpts, research_brief
+from .reader import citations_in, read_evidence, reference, SYSTEM
+from .research_evidence import brief_markdown, driver_excerpts, research_brief, estimate_tokens, token_batches
 from .retrieval import local_reranker, Retriever, tasks_for
 from .store import DATABASE, pages as read_pages
 
@@ -155,12 +155,31 @@ def supported_citations(answer, docs, verified_refs=()):
 
 
 def company_answer_supported(answer, docs, company, plan, verified_refs=()):
-    """A local read must not make claims about the absent peer's evidence."""
-    if not supported_citations(answer,docs,verified_refs):
+    """Validate company-scoped references, not incidental mentions of peers.
+
+    A source may legitimately mention a competitor. The reader is given only
+    the current issuer's questions and evidence, not other issuers' context.
+    """
+    if not supported_citations(answer, [p for p in docs if p["company"]==company], verified_refs):
         return False
-    prose = re.sub(r"\[[^\[\]\n]+\s\|\s[^\[\]\n]+\s\|\s[^\[\]\n]+\]","",answer)
-    return not any(contains(prose,name) for peer in plan.companies if peer!=company
-                   for name in plan.company_aliases.get(peer,[peer]) if len(name)>=3)
+    prose = re.sub(r"\[[^\[\]\n]+\s\|\s[^\[\]\n]+\s\|\s[^\[\]\n]+\]", "", answer)
+    for sentence in re.split(r"[.!?\n]+",prose):
+        if not re.search(r"\b(?:no (?:direct |relevant |supporting )?(?:evidence|information|data)|not (?:available|provided|disclosed)|missing|unavailable)\b",sentence,re.I):
+            continue
+        if any(contains(sentence,name) for peer in plan.companies if peer!=company
+               for name in plan.company_aliases.get(peer,[peer]) if len(name)>=3):
+            # One company's source cannot establish another company's absence.
+            return False
+    return True
+
+
+def local_objective(text, plan):
+    """Remove peer names from independent reading prompts without changing topics."""
+    aliases = {alias for c in plan.companies for alias in plan.company_aliases.get(c, [c]) if len(alias)>=3}
+    if not aliases:
+        return text
+    pattern = r"(?<!\w)(?:" + "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True)) + r")(?!\w)"
+    return re.sub(pattern, "the company", text, flags=re.I)
 
 
 def structured_context(resolved, company):
@@ -194,6 +213,36 @@ def reported_rows_remaining(reported, calculated_frames):
     return reported.loc[keep].copy()
 
 
+def comparison_notes(notes, *, api, model, context, budget, progress):
+    """Fit independent readings into a comparison prompt without dropping firms.
+
+    Most peer comparisons fit in one call. For wider research, ask the model
+    to compress each group of notes, retaining citations and material gaps.
+    The original company answers remain visible even if compression fails.
+    """
+    groups = list(token_batches(notes,budget))
+    while len(groups)>1:
+        compressed = []
+        for group in groups:
+            response = api.chat(model=model,messages=[{"role":"system","content":SYSTEM},
+                {"role":"user","content":"Condense these company readings for a later comparative analysis. "
+                 "Preserve each issuer, reporting period, material figures, definitions, original citations and disclosure gaps. "
+                 "Do not rank companies or invent information.\n"+group}],
+                options={"num_ctx":context,"num_predict":1536,"temperature":0},
+                think=False if model.startswith("qwen3:") else None)
+            value = response["message"]["content"].strip()
+            original_refs, refs = citations_in(group), citations_in(value)
+            if not value or response.get("done_reason")=="length" or not refs<=original_refs:
+                raise RuntimeError("Comparison-note compression was incomplete or changed citations.")
+            compressed.append(("Company research notes",value))
+        smaller = list(token_batches(compressed,budget))
+        if len(smaller)>=len(groups):
+            raise RuntimeError("Comparison notes still exceed context.")
+        groups=smaller
+        progress(f"Condensed comparison evidence to {len(groups)} input batch(es).")
+    return groups[0] if groups else ""
+
+
 def research(question, retrieved, *, model, context, overflow, progress, vision_model="auto", resolved=None, audit=False, on_audit=None):
     """Map independent focused retrieval results, then synthesize cited subanswers."""
     selections = retrieved["selections"]
@@ -204,7 +253,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
     company_context = {c:structured_context(resolved,c) for c in plan.companies}
     verified_refs = {c:citations_in(facts) for c,facts in company_context.items()}
     if not docs:
-        return "No indexed evidence was located for the requested scope."
+        return "No indexed evidence was located for the requested scope: " + ", ".join(plan.companies) + "."
     # Original-image inspection uses a local visual model only when requested.
     # Numeric gap recovery separately verifies candidate cells against sources.
     reader_model = model
@@ -239,45 +288,56 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
     # company. No subquestion is discarded to meet a model context limit.
     work = []
     for company, group in grouped.items():
-        batch, used = [], 0
+        batch, used, seen = [], 0, set()
         for item in group:
-            length = len((item["task"].facet or item["task"].question.split(". Research objective:",1)[0]).encode())+8
+            objective = item["task"].facet or item["task"].question.split(". Research objective:",1)[0]
+            length = len(objective.encode())+8 if objective not in seen else 0
             if batch and used+length > max(512,context//5):
                 work.append((company,batch))
                 batch,used=[],0
+                seen=set()
+                length=len(objective.encode())+8
             batch.append(item)
             used += length
+            seen.add(objective)
         if batch:
             work.append((company,batch))
     for company, group in work:
         selected = unique_pages(group)
         subquestions = list(dict.fromkeys(s["task"].facet or s["task"].question.split(". Research objective:",1)[0] for s in group))
+        local_questions = [local_objective(q,plan) for q in subquestions]
+        targets = list(dict.fromkeys(s["task"].period for s in group if s["task"].period))
+        time_scope = ", ".join(targets) or "the requested or latest available periods"
         focused = (f"Analyze ONLY {company}, using only its evidence. This is an independent company reading; "
                    "peer comparison takes place later. Do not assess whether other companies have evidence.\n"
-                   f"Overall research objective (context only, not a request to compare peers in this call): {question}\n"
+                   f"Research objective: {local_objective(question,plan)}\nReporting periods to investigate: {time_scope}\n"
                    "Use these evidence requests to guide the company-specific analysis, not as questions to repeat:\n" +
-                   "\n".join(f"- {q}" for q in subquestions))
+                   "\n".join(f"- {q}" for q in local_questions))
         guard = ("Answer the user's actual question concisely. Give the most relevant findings first, with exact source references. "
                  "Do not list retrieval steps, unrelated metrics, raw source passages, repeated tables or candidate lists. "
                  "Distinguish management's stated drivers from analytical hypotheses and explicitly identify missing evidence. Never fill gaps from memory.")
         if broad_research:
-            numbered="\n".join(f"{i}. {part}" for i,part in enumerate(subquestions,1))
-            instruction = ("Answer only the listed qualitative questions; numerical results are handled separately. "
+            numbered="\n".join(f"{i}. {part}" for i,part in enumerate(local_questions,1))
+            instruction = ("Address the research questions; separately provided numerical results need not be repeated. "
                            if resolved is not None else "Answer every part of the user's question in numbered sections. ")
             focused = (f"Research {company} independently. {instruction}"
-                       f"Research objective: {question}\nRequested questions and research angles:\n{numbered}")
+                       f"Research objective: {local_objective(question,plan)}\n"
+                       f"Reporting periods to investigate: {time_scope}\nRequested evidence objectives:\n{numbered}")
             guard += (" Give an analyst's evidence-grounded interpretation, not just an extractive summary. "
                       "For each question give a direct finding, supporting sources, and separately labelled inference/assumptions where useful. "
-                      "Discuss directional valuation sensitivities and alternative explanations without fabricating forecasts or market data. "
-                      "Distinguish revenue, operating profit, margins and cash flow. Do not infer product profitability from revenue share alone. "
-                      "If no product-level profits are disclosed, identify the best supported revenue proxy explicitly and explain its limitation. "
-                      "Avoid saying all information is missing when some related evidence is available.")
+                      "For changes over time, present a concise period-by-period table when comparable values exist. Keep the actual source labels and units; "
+                      "explicitly address each requested period, including gaps; do not replace the requested series with only the latest observation. "
+                      "distinguish amounts, shares, changes, overlapping categories and their denominators. Do not equate a portfolio share with profitability. "
+                      "Use reported shares where available; simple derived shares or growth rates require explicit compatible inputs, formula and citations, and must be labelled calculated. "
+                      "Use appropriate industry economics and observable return proxies when the requested return measure is not disclosed or not comparable. Explain the proxy, not a fictitious ROIC. "
+                      "Discuss future prospects only as conditional analysis grounded in reported performance, capital needs, risks and management commentary. "
+                      "Identify the specific missing company-period or metric, and continue with all available evidence. Never treat unrelated or earlier data as the requested quarter.")
         if resolved is not None:
             facts = company_context[company]
             if facts and len(facts.encode())<context//4:
                 guard += " The verified structured results are " + facts + ". Do not replace these or confuse durations."
-            guard += (" Answer only the requested qualitative subquestions. The numerical work is already complete or explicitly unresolved. "
-                      "Do not recalculate it, repeat the table, or claim a supplied verified result is missing. "
+            guard += (" Do not recalculate or repeat the supplied structured results, or claim a supplied verified result is missing. "
+                      "Other requested evidence, including numerical business breakdowns not covered by those results, still needs to be read and cited. "
                       "Explain causes only where requested and supported; label hypotheses. Unresolved values remain review-only.")
         guard += f" Discuss only {company}; never claim that another company's figures or reports are missing. Separate actual results from guidance and forecast."
         progress(f"Reading {company}: {len(subquestions)} subquestions, {len(selected)} pages")
@@ -289,17 +349,12 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                                    task_suffix=guard,research_mode=broad_research,on_audit=on_audit)
             if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
                 progress(f"{company}: retrying reading with strict company scope and citation requirements.")
-                retry_docs=selected
-                if broad_research:
-                    _,focused_docs=research_brief(group,plan.research_facets,company,reference)
-                    if focused_docs:
-                        retry_docs=focused_docs
-                answer = read_evidence(focused,retry_docs,vision=vision,model=reader_model,
+                answer = read_evidence(focused,selected,vision=vision,model=reader_model,
                                        context=context,overflow=overflow,progress=progress,
                                        task_suffix=guard+" Use ONLY exact supplied [company | file | location] labels. Do not discuss any peer, even to state its data is missing.",
                                        research_mode=broad_research,on_audit=on_audit)
             if not company_answer_supported(answer,selected,company,plan,verified_refs[company]):
-                reason = "Model response lacked valid company-scoped citations or discussed other companies."
+                reason = "Model response lacked valid company-scoped citations."
                 answer = ""
         except Exception as error:
             if overflow == "raise" and isinstance(error, ValueError):
@@ -307,17 +362,9 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
             progress(f"Local source reading failed ({type(error).__name__}: {error})")
             reason = f"Local source reading failed ({type(error).__name__}): {str(error)[:400]}"
             answer = ""
-        denied_evidence = bool(re.search(r"\bno (?:direct |supporting |relevant )?evidence\b",answer,re.I))
-        if broad_research:
-            # A specific disclosure gap must not erase other findings. Check
-            # for blanket refusals rather than matching "no evidence of" an
-            # individual metric, risk, profit measure or hypothesis.
-            denied_evidence = bool(re.search(
-                r"\b(?:no (?:direct |supporting |relevant )?evidence (?:was |is )?(?:found|available|provided|located)"
-                r"|(?:cannot|unable to) answer (?:the |this )?(?:question|request))\b",
-                answer,re.I))
-            if len(answer.split())>=80 and len(citations_in(answer))>=2:
-                denied_evidence=False
+        # A cited, partial answer is still useful. A disclosure gap in one
+        # period or metric must never erase the remaining evidence.
+        denied_evidence = not citations_in(answer) and bool(re.search(r"\bno (?:direct |supporting |relevant )?evidence\b",answer,re.I))
         if not answer or "Partial model reading:" in answer or denied_evidence:
             # A failed model call is not a finding of absent evidence. A
             # deterministic excerpt from a contemporary verified source remains
@@ -347,7 +394,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
             # An otherwise grounded answer is retained. Only genuinely omitted
             # explicit facets get a focused second reading, not a full rerun.
             explicit_parts=set(question_parts(question))
-            expected=[f for f in plan.research_facets if f.question in subquestions and f.question in explicit_parts]
+            expected=[f for f in plan.research_facets if f.question in subquestions and (f.model_search or f.question in explicit_parts)]
             outstanding=missing_facets(answer,expected)
             if outstanding:
                 gaps=[s for s in group if s["task"].facet in {f.question for f in outstanding}]
@@ -356,7 +403,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
                 if gap_docs:
                     try:
                         extra=read_evidence("Answer only these unanswered parts for "+company+":\n"+
-                            "\n".join(f.question for f in outstanding),gap_docs,vision=vision,
+                            "\n".join(local_objective(f.question,plan) for f in outstanding),gap_docs,vision=vision,
                             model=reader_model,context=context,overflow=overflow,progress=progress,task_suffix=guard,
                             research_mode=True,on_audit=on_audit)
                         if not company_answer_supported(extra,gap_docs,company,plan,verified_refs[company]):
@@ -371,7 +418,7 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
         notes.append((company,answer))
     for company in plan.companies:
         if company not in grouped:
-            notes.append((company,"No source pages were retrieved for this scope; driver analysis is unavailable."))
+            notes.append((company,"No source pages were retrieved for this company under the requested scope. No conclusion can be drawn for it."))
     if len(notes) == 1:
         final = notes[0][1]
     else:
@@ -379,20 +426,23 @@ def research(question, retrieved, *, model, context, overflow, progress, vision_
         # Never replace a successful company analysis with a lossy synthesis.
         from .reader import client
         facts = "\n".join(f"{c}: {company_context[c]}" for c in plan.companies) if resolved is not None else ""
-        combined = list(batches(notes, max(1024,context-4096-len((question+facts).encode()))))
         final = "\n\n".join(f"### {name}\n{note}" for name,note in notes)
         note_refs = set().union(*(citations_in(note) for _,note in notes))
-        if len(combined)==1 and len((question+facts).encode())<context//2 and all(supported_citations(note,docs,verified_refs[name]) for name,note in notes):
+        evidenced = {p["company"] for p in docs if reference(p) in note_refs}
+        budget = context-4096-estimate_tokens(question+facts+SYSTEM)
+        if budget>=1200 and evidenced:
             try:
                 api = client()
-                response = api.chat(model=model or "qwen3:14b",messages=[{"role":"system","content":SYSTEM},
-                    {"role":"user","content":f"Compare the documented commonalities and differences across the company-specific readings. Retain citations from each company, conflicts, gaps and material qualifications. Separate documented drivers from hypotheses. If the user requests a qualitative ranking, explain the criteria, make the ordering conditional on the available evidence, and acknowledge limited comparability; do not invent numerical scores. Do not repeat the company summaries, tables or claim verified figures are missing.\nQuestion: {question}\nVerified structured context:\n{facts}\nCompany readings:\n{combined[0]}"}],
+                chosen_model = model or "qwen3:14b"
+                combined = comparison_notes(notes,api=api,model=chosen_model,context=context,budget=budget,progress=progress)
+                response = api.chat(model=chosen_model,messages=[{"role":"system","content":SYSTEM},
+                    {"role":"user","content":f"Answer the comparative question directly using the company readings. Cover every requested company: {', '.join(plan.companies)}. Retain citations from each company with usable evidence, conflicts, gaps and material qualifications. Separate documented facts from hypotheses. Compare like-for-like categories and periods, explain meaningful differences in definitions, and do not turn a proxy into the requested measure. If the user asks which is best, explain the criteria, give the strongest supported conditional conclusion, and identify companies or periods that cannot be assessed; do not invent scores or forecast values. Do not repeat the company summaries or claim verified figures are missing.\nQuestion: {question}\nVerified structured context:\n{facts}\nCompany readings:\n{combined}"}],
                     options={"num_ctx":context,"num_predict":3072,"temperature":0},think=False if (model or "qwen3:14b").startswith("qwen3:") else None)
                 candidate = response["message"]["content"].strip()
                 refs = citations_in(candidate)
                 cited_companies = {p["company"] for p in docs if reference(p) in refs}
                 if (response.get("done_reason")!="length" and refs and refs<=note_refs
-                        and set(plan.companies)<=cited_companies):
+                        and evidenced<=cited_companies):
                     final += "\n\n### Commonalities and differences\n"+candidate
             except Exception as error:
                 progress(f"Synthesis unavailable ({type(error).__name__}); preserving all subanswers.")

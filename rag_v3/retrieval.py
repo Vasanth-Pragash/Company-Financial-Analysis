@@ -10,7 +10,7 @@ import numpy as np
 from .comparison import actual_period, rule_for
 from .lookup import ALIASES, metric_name
 from .layout import statement_title
-from .query_plan import file_type, query_periods, period_sort, document_periods
+from .query_plan import file_type, query_periods, period_sort, document_periods, search_periods
 from .query_plan import facet_kind
 from .search import chunk_groups, search_text, tokens, client, vectors, model_revision
 from .vector_index import open_index
@@ -25,6 +25,7 @@ class RetrievalTask:
     unit_kind: str = "auto"
     purpose: str = "value"
     facet: str = ""
+    model_search: bool = False
 
 
 def tasks_for(plan, missing=None):
@@ -58,7 +59,8 @@ def tasks_for(plan, missing=None):
             # folded into that search instead of duplicating every model angle.
             for facet in plan.research_facets:
                 for p in query_periods(facet.question) or plan.periods or [""]:
-                    tasks.append(RetrievalTask(company,facet.query,period=p,purpose="narrative",facet=facet.question))
+                    tasks.append(RetrievalTask(company,facet.query,period=p,purpose="narrative",
+                                               facet=facet.question,model_search=facet.model_search))
         elif not plan.metrics and (plan.narrative or not plan.statements):
             # Preserve the original analysis question even if model-generated
             # subquestions focus too narrowly on retrieving metric values.
@@ -78,6 +80,7 @@ class Retriever:
         self.reranker = reranker
         self.by_company = defaultdict(list)
         self.counters, self.lengths, self.facts, self.file_periods, self.records = {}, {}, {}, {}, {}
+        self.file_search_periods = {}
         self.query_vectors, self.vector_presence = {}, {}
         self._index = self._api = None
         self.vector_status = "keyword/direct evidence"
@@ -91,15 +94,16 @@ class Retriever:
             self.facts[pid] = json.loads(page["facts"])
             key = (page["company"], page["source"])
             self.file_periods.setdefault(key, document_periods(page))
+            self.file_search_periods.setdefault(key, search_periods(page))
         self.latest_by_company = defaultdict(int)
-        for (company,_),periods in self.file_periods.items():
+        for (company,_),periods in self.file_search_periods.items():
             self.latest_by_company[company] = max(self.latest_by_company[company],max(map(period_sort,periods),default=0))
 
     def lexical(self, task, docs):
         words = set(tokens(task.question)) - set("the a are is in for of and to what how from give me reported find verify exact metric scope period".split())
         if task.facet:
             # Company names in every indexed filename do not distinguish pages.
-            words -= set(tokens(" ".join(self.plan.company_aliases.get(task.company,[task.company]))))
+            words -= set(tokens(" ".join(alias for names in self.plan.company_aliases.values() for alias in names)))
             words -= set("company business research which any their they makes most money see".split())
         ids = [p["page_id"] for p in docs]
         lengths = np.array([self.lengths[i] for i in ids])
@@ -112,6 +116,13 @@ class Retriever:
         return scores
 
     def direct(self, task, page):
+        if task.model_search:
+            # Model-selected terminology is the evidence target. Favor direct
+            # headings and table labels without a sector-specific routing list.
+            terms = set(tokens(task.question))
+            headings = set(tokens(page["heading"]))
+            labels = set(tokens(" ".join(f["label"] for f in self.facts[page["page_id"]])))
+            return min(12, 2*len(terms & headings) + len(terms & labels))
         if task.facet:
             # Rank source *types of evidence* rather than counting ubiquitous
             # words like revenue or valuation in unrelated accounting notes.
@@ -152,17 +163,19 @@ class Retriever:
 
     def metadata(self, task, page):
         periods = self.file_periods[(page["company"], page["source"])]
+        hints = self.file_search_periods[(page["company"], page["source"])]
         score = 0
         if task.period:
             if task.period in periods: score += 18
+            elif task.period in hints: score += 14  # discovery only; dates still need source evidence
             elif any(p[-4:] == task.period[-4:] for p in periods): score += 3
         if task.purpose=="narrative":
             kind = file_type(page)
             if task.facet:
                 # Prefer contemporary disclosures but don't exclude older
                 # evidence or documents without recognisable period filenames.
-                if not task.period and not re.search(r"\b(?:historical|history|since|over time|long term)\b",task.question,re.I) and periods:
-                    age = max(0,self.latest_by_company[task.company]-max(map(period_sort,periods)))
+                if not task.period and not re.search(r"\b(?:historical|history|since|over time|long term)\b",task.question,re.I) and hints:
+                    age = max(0,self.latest_by_company[task.company]-max(map(period_sort,hints)))
                     score += 24/(1+age/6)
                 score += 5 if kind in {"annual report","presentation","transcript"} else 0
             elif kind=="transcript":
@@ -193,16 +206,23 @@ class Retriever:
         if task.purpose=="narrative" and task.period and not self.plan.files and not self.plan.page_numbers:
             # Prefer filings from the requested period for explanations of
             # changes. Comparative numeric lookup keeps its broader search.
-            contemporary = [name for name in file_scores if task.period in self.file_periods[(task.company,name)]]
+            contemporary = [name for name in file_scores if task.period in self.file_search_periods[(task.company,name)]]
             if contemporary:
                 names = sorted(contemporary,key=lambda name:(-file_scores[name],name))[:self.top_files]
+            else:
+                # Comparative columns may still supply the missing quarter.
+                # Prefer the same fiscal year rather than unrelated history.
+                same_year = [name for name in file_scores if any(
+                    p[-4:] == task.period[-4:] for p in self.file_search_periods[(task.company,name)])]
+                if same_year:
+                    names = sorted(same_year,key=lambda name:(-file_scores[name],name))[:self.top_files]
         if self.plan.files:
             names = list(file_scores)
         if self.plan.latest:
             # For a latest request, prefer the most recent actual indexed file
             # of the requested type, even if an older report says 'latest' more often.
             credible = {p["source"] for p,d in zip(docs,direct) if d>=25} if self.plan.statements else set()
-            dated = {name: max(map(period_sort,self.file_periods[(task.company,name)]),default=0)
+            dated = {name: max(map(period_sort,self.file_search_periods[(task.company,name)] if task.purpose=="narrative" else self.file_periods[(task.company,name)]),default=0)
                      for name in file_scores if not credible or name in credible}
             if max(dated.values(),default=0):
                 latest = max(dated.values())

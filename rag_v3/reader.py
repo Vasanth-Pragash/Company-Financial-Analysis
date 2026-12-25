@@ -19,13 +19,16 @@ figures, standalone and consolidated accounts, movements and levels. Preserve si
 scales and currencies. Flag conflicting evidence or missing information explicitly.
 Never guess, estimate, interpolate, or fill a missing financial value. Only report
 figures explicitly supported by the original source; cite the exact source wording.
+For an explicitly requested analysis, simple arithmetic derived from compatible
+source values is allowed if labelled calculated, with inputs, formula and citations.
 Model notes and review candidates are not independently verified financial inputs.
 If a row, unit, period, scope or amount is ambiguous, say it requires source review."""
 
 RESEARCH_GUIDANCE = ("For open-ended research, distinguish reported facts and management statements from your own analysis. "
     "You may form evidence-grounded, explicitly labelled hypotheses, directional valuation implications and conditional scenarios, "
     "but do not invent company facts, market prices, segment profits, forecast values or unsupported causal relationships. "
-    "If only revenue by product or segment is disclosed, call it revenue, not profit or earnings. "
+    "Distinguish quantities, amounts, shares, profit, returns and growth rates; a business mix is not a profit mix. "
+    "Do not combine overlapping categories or incompatible reporting periods, units or denominators. "
     "Explain what additional data would be needed to verify unresolved assumptions.")
 
 
@@ -61,7 +64,12 @@ def compact_evidence(page):
     """
     body = re.sub(r"[ \t]+"," ",page["body"])
     body = re.sub(r"\n[ \n]+","\n\n",body).strip()
-    parts = [body] if body else []
+    parts = []
+    if "verified_document_type" in page:
+        parts.append(f"Content-derived document type: {page['verified_document_type']}; reporting period: "
+                     f"{page.get('reporting_period') or 'unconfirmed; verify the date in the source, filename is only a search hint'}.")
+    if body:
+        parts.append(body)
     known = clean_text(body)
     rows = list(dict.fromkeys(evidence_rows(page)))
     if rows:
@@ -158,7 +166,9 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
         limits = list(dict.fromkeys([limit, min(3072,limit*2)]))
         for attempt, output_limit in enumerate(limits):
             instruction = task if not attempt else task + " Return only the essential findings; be concise."
-            message = {"role": "user", "content": f"{instruction}\n{task_suffix}\nQuestion: {question}\nSources:\n{text}"}
+            # The stage instruction comes last: an evidence extraction call
+            # must not try to answer all periods or synthesize a peer ranking.
+            message = {"role": "user", "content": f"{task_suffix}\nQuestion: {question}\nCurrent task: {instruction}\nSources:\n{text}"}
             if image:
                 message["images"] = [image]
             model_calls+=1
@@ -219,9 +229,11 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
 
     # Map every batch, then recursively combine the notes. Never discard a
     # tail page just because the selected reports exceed the context window.
-    task = ("Extract concise relevant reported facts and management statements from THIS batch with original citations. "
-            "Save analytical hypotheses for final synthesis. "
-            "Do not infer that a fact, period or company lacks evidence because it is absent from this batch. Say NONE if irrelevant.")
+    task = ("This is evidence extraction, not the final answer. Extract only relevant reported facts and management statements from THIS batch with original citations. "
+            "Retain each relevant period, source label, actual value, unit, denominator, reporting basis and any necessary comparison figures. "
+            "For a breakdown keep the total and categories together; preserve different categories even when their names are unfamiliar. "
+            "Save interpretation and ranking for final synthesis. Do not state that facts, periods or companies lack evidence because they are absent from this batch. "
+            "Return NONE if the entire batch is irrelevant.")
     notes = []
     failures = []
     for i, (text, page) in enumerate(jobs, 1):
@@ -261,7 +273,8 @@ def read_evidence(question, docs, *, vision=False, model=None, context=16384,
         groups = list(pack(notes, budget))
         try:
             if len(groups) == 1:
-                result = generate(groups[0], "Synthesize the notes. Retain original citations and material findings, addressing every explicit question.",limit=2048)
+                result = generate(groups[0], "Produce the final analysis from these notes. Retain original citations, material period-by-period figures and supporting evidence, addressing every explicit question. "
+                                  "Explain gaps and differences in definitions, give supported interpretation and distinguish calculated values from reported values.",limit=2048)
                 refs = citations_in(result)
                 if evidence_refs and (not refs<=set().union(*evidence_refs) or (not research_mode and any(not refs&batch_refs for batch_refs in evidence_refs))):
                     raise RuntimeError("Synthesis lost or changed citations from an evidence batch.")
